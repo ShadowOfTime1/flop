@@ -34,7 +34,7 @@ A Telegram bot that watches the node and tells me when something is wrong:
 - recovery after any of the above
 - new comments, label changes and state changes on my operator application issue
 
-`/status` returns the current state. The bot answers only the first chat that sends `/start`.
+`/status` returns the current state. `/digest` returns fresh evidence for a progress note on the application (common finalized hash per node vs the reference, uptime and restarts, peer ID, disk), and `DIGEST_HOURS` sends it on a schedule. The bot also warns when free disk drops below `DISK_MIN_FREE_PCT`. The bot answers only the first chat that sends `/start`.
 
 Setup:
 

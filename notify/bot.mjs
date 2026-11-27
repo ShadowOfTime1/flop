@@ -1,5 +1,5 @@
 // Telegram alerts for a FLOP node: node health, finality lag and an operator application issue.
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, statfsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 
@@ -20,6 +20,9 @@ const env = loadEnv();
 const TOKEN = env.TG_TOKEN;
 let CHAT = env.TG_CHAT_ID || "";
 const ISSUE = env.ISSUE || "";
+const DISK_PATHS = (env.DISK_PATHS || "/").split(",").map((x) => x.trim()).filter(Boolean);
+const DISK_MIN_FREE_PCT = Number(env.DISK_MIN_FREE_PCT || 15);
+const DIGEST_HOURS = Number(env.DIGEST_HOURS || 0);
 const MAX_LAG = Number(env.MAX_LAG || 30);
 const STALL_SEC = Number(env.STALL_SEC || 300);
 // NODES: "name|container|local rpc|reference rpc[|max lag|stall sec]", several separated by ";"
@@ -46,7 +49,12 @@ const TEXT = {
     labels: (n) => `#${n}: labels changed`,
     state: (n, st) => `#${n}: issue ${st}`,
     linked: "Connected. Commands: /status",
-    help: "Commands: /status",
+    help: "Commands: /status, /digest",
+    disk: (p, free, total) => `disk ${p}: ${free} GB free of ${total} GB`,
+    diskLow: "[DISK] free space is low",
+    diskOk: "[OK] disk space is fine again",
+    digest: "Digest for the application update",
+    uptime: (c, since, restarts) => `${c}: up since ${since}, restarts ${restarts}`,
   },
   ru: {
     container: (c, s) => `контейнер ${c}: ${s}`,
@@ -62,7 +70,12 @@ const TEXT = {
     labels: (n) => `#${n}: метки изменились`,
     state: (n, st) => `#${n}: issue ${st}`,
     linked: "Подключено. Команды: /status",
-    help: "Команды: /status",
+    help: "Команды: /status, /digest",
+    disk: (p, free, total) => `диск ${p}: свободно ${free} из ${total} ГБ`,
+    diskLow: "[ДИСК] мало свободного места",
+    diskOk: "[OK] места на диске снова достаточно",
+    digest: "Сводка для обновления заявки",
+    uptime: (c, since, restarts) => `${c}: работает с ${since}, рестартов ${restarts}`,
   },
 };
 const T = TEXT[env.BOT_LANG] || TEXT.en;
@@ -161,6 +174,66 @@ async function checkNodes() {
   save();
 }
 
+function disks() {
+  return DISK_PATHS.map((path) => {
+    const st = statfsSync(path);
+    const total = st.blocks * st.bsize;
+    const free = st.bavail * st.bsize;
+    return { path, total: Math.round(total / 1e9), free: Math.round(free / 1e9), pct: (free / total) * 100 };
+  });
+}
+
+async function checkDisk() {
+  const low = disks().filter((d) => d.pct < DISK_MIN_FREE_PCT);
+  const text = disks().map((d) => T.disk(d.path, d.free, d.total)).join("\n");
+  if (low.length && !state.diskAlert) await send(`<b>${T.diskLow}</b>\n${text}`);
+  else if (!low.length && state.diskAlert) await send(`<b>${T.diskOk}</b>\n${text}`);
+  state.diskAlert = low.length > 0;
+  save();
+}
+
+function uptime(container) {
+  try {
+    const [started, restarts] = execFileSync("docker", ["inspect", "-f", "{{.State.StartedAt}} {{.RestartCount}}", container], { encoding: "utf8" }).trim().split(" ");
+    return T.uptime(container, started.slice(0, 19) + "Z", restarts);
+  } catch {
+    return T.container(container, "missing");
+  }
+}
+
+async function finalizedHash(url, height) {
+  return rpc(url, "chain_getBlockHash", [height]);
+}
+
+// Fresh evidence for a progress note: per node a common finalized height checked against the reference.
+async function digest() {
+  const out = [`<b>${T.digest}</b> (${new Date().toISOString().slice(0, 19)}Z)`];
+  for (const node of NODES) {
+    const s = await nodeStatus(node);
+    out.push("", T.status(s), uptime(node.container));
+    if (s.local != null && s.public != null) {
+      const h = Math.min(s.local, s.public) - 5;
+      try {
+        const [a, b] = await Promise.all([finalizedHash(node.local, h), finalizedHash(node.reference, h)]);
+        out.push(`#${h} ${a} ${a === b ? "= reference" : "!= reference " + b}`);
+      } catch {}
+    }
+    try {
+      out.push(`peer ${await rpc(node.local, "system_localPeerId")}`);
+    } catch {}
+  }
+  out.push("", disks().map((d) => T.disk(d.path, d.free, d.total)).join("\n"));
+  return out.join("\n");
+}
+
+async function checkDigest() {
+  if (!DIGEST_HOURS) return;
+  if (state.digestAt && Date.now() - state.digestAt < DIGEST_HOURS * 3600_000) return;
+  if (state.digestAt) await send(await digest());
+  state.digestAt = Date.now();
+  save();
+}
+
 const statusAll = async () => (await Promise.all(NODES.map(nodeStatus))).map(T.status).join("\n\n");
 
 const gh = (path) => JSON.parse(execFileSync("gh", ["api", path], { encoding: "utf8" }));
@@ -205,6 +278,7 @@ async function poll() {
         }
         if (from !== CHAT) continue;
         if (m.text === "/status") await send(await statusAll());
+        else if (m.text === "/digest") await send(await digest());
         else if (m.text === "/start") await send(T.help);
       }
       state.offset = offset;
@@ -228,4 +302,6 @@ if (!TOKEN) {
 }
 every(60_000, checkNodes);
 every(300_000, checkIssue);
+every(600_000, checkDisk);
+every(600_000, checkDigest);
 poll();
