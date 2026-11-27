@@ -20,16 +20,16 @@ const env = loadEnv();
 const TOKEN = env.TG_TOKEN;
 let CHAT = env.TG_CHAT_ID || "";
 const ISSUE = env.ISSUE || "";
-// NODES: "name|container|local rpc|reference rpc", several separated by ";"
+const MAX_LAG = Number(env.MAX_LAG || 30);
+const STALL_SEC = Number(env.STALL_SEC || 300);
+// NODES: "name|container|local rpc|reference rpc[|max lag|stall sec]", several separated by ";"
 const NODES = (env.NODES ||
   `testnet|${env.CONTAINER || "flop-testnet-observer"}|${env.LOCAL_RPC || "http://127.0.0.1:9944"}|${env.PUBLIC_RPC || "https://testnet.flop.network/"}`)
   .split(";").map((e) => e.trim()).filter(Boolean)
   .map((e) => {
-    const [name, container, local, reference] = e.split("|").map((x) => x.trim());
-    return { name, container, local, reference };
+    const [name, container, local, reference, maxLag, stallSec] = e.split("|").map((x) => x.trim());
+    return { name, container, local, reference, maxLag: Number(maxLag || MAX_LAG), stallSec: Number(stallSec || STALL_SEC) };
   });
-const MAX_LAG = Number(env.MAX_LAG || 30);
-const STALL_SEC = Number(env.STALL_SEC || 300);
 
 const TEXT = {
   en: {
@@ -135,13 +135,13 @@ function problems(node, s, st) {
   if (s.container !== "running") p.push(T.container(node.container, s.container));
   else if (s.rpcError) p.push(T.rpcDown(s.rpcError));
   if (s.peers === 0) p.push(T.noPeers);
-  if (s.lag != null && s.lag > MAX_LAG) p.push(T.lag(s.lag));
+  if (s.lag != null && s.lag > node.maxLag) p.push(T.lag(s.lag));
   if (s.local != null) {
     if (st.lastFinal !== s.local) {
       st.lastFinal = s.local;
       st.lastFinalAt = Date.now();
-    } else if (Date.now() - st.lastFinalAt > STALL_SEC * 1000) {
-      p.push(T.stall(s.local, STALL_SEC / 60));
+    } else if (Date.now() - st.lastFinalAt > node.stallSec * 1000) {
+      p.push(T.stall(s.local, node.stallSec / 60));
     }
   }
   return p;
