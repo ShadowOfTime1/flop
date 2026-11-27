@@ -49,7 +49,8 @@ const TEXT = {
     labels: (n) => `#${n}: labels changed`,
     state: (n, st) => `#${n}: issue ${st}`,
     linked: "Connected. Commands: /status",
-    help: "Commands: /status, /digest",
+    help: "Commands:\n/status - node state\n/digest - fresh evidence for an application update\n/help - this list",
+    commands: [["status", "Node state"], ["digest", "Fresh evidence for an application update"], ["help", "List of commands"]],
     disk: (p, free, total) => `disk ${p}: ${free} GB free of ${total} GB`,
     diskLow: "[DISK] free space is low",
     diskOk: "[OK] disk space is fine again",
@@ -70,7 +71,8 @@ const TEXT = {
     labels: (n) => `#${n}: метки изменились`,
     state: (n, st) => `#${n}: issue ${st}`,
     linked: "Подключено. Команды: /status",
-    help: "Команды: /status, /digest",
+    help: "Команды:\n/status - состояние нод\n/digest - свежая сводка для обновления заявки\n/help - этот список",
+    commands: [["status", "Состояние нод"], ["digest", "Свежая сводка для обновления заявки"], ["help", "Список команд"]],
     disk: (p, free, total) => `диск ${p}: свободно ${free} из ${total} ГБ`,
     diskLow: "[ДИСК] мало свободного места",
     diskOk: "[OK] места на диске снова достаточно",
@@ -279,7 +281,7 @@ async function poll() {
         if (from !== CHAT) continue;
         if (m.text === "/status") await send(await statusAll());
         else if (m.text === "/digest") await send(await digest());
-        else if (m.text === "/start") await send(T.help);
+        else if (m.text === "/start" || m.text === "/help") await send(T.help);
       }
       state.offset = offset;
       save();
@@ -300,6 +302,8 @@ if (!TOKEN) {
   console.error(`TG_TOKEN is missing in ${ENV}`);
   process.exit(1);
 }
+tg("setMyCommands", { commands: T.commands.map(([command, description]) => ({ command, description })) })
+  .catch((e) => console.error("setMyCommands:", e.message));
 every(60_000, checkNodes);
 every(300_000, checkIssue);
 every(600_000, checkDisk);
