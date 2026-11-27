@@ -26,6 +26,7 @@ Needs `curl` and `jq`, and the node RPC on `127.0.0.1:9944`.
 
 A Telegram bot that watches the node and tells me when something is wrong:
 
+- one or more nodes (`NODES`, e.g. Testnet and a Devnet rehearsal on the same host)
 - container stopped or RPC not answering
 - zero peers
 - finalized height behind the public RPC by more than `MAX_LAG` blocks

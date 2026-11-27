@@ -20,9 +20,14 @@ const env = loadEnv();
 const TOKEN = env.TG_TOKEN;
 let CHAT = env.TG_CHAT_ID || "";
 const ISSUE = env.ISSUE || "";
-const CONTAINER = env.CONTAINER || "flop-testnet-observer";
-const LOCAL_RPC = env.LOCAL_RPC || "http://127.0.0.1:9944";
-const PUBLIC_RPC = env.PUBLIC_RPC || "https://testnet.flop.network/";
+// NODES: "name|container|local rpc|reference rpc", several separated by ";"
+const NODES = (env.NODES ||
+  `testnet|${env.CONTAINER || "flop-testnet-observer"}|${env.LOCAL_RPC || "http://127.0.0.1:9944"}|${env.PUBLIC_RPC || "https://testnet.flop.network/"}`)
+  .split(";").map((e) => e.trim()).filter(Boolean)
+  .map((e) => {
+    const [name, container, local, reference] = e.split("|").map((x) => x.trim());
+    return { name, container, local, reference };
+  });
 const MAX_LAG = Number(env.MAX_LAG || 30);
 const STALL_SEC = Number(env.STALL_SEC || 300);
 
@@ -34,10 +39,10 @@ const TEXT = {
     lag: (n) => `behind the network by ${n} blocks`,
     stall: (h, m) => `finality stuck at #${h} for more than ${m} min`,
     status: (s) =>
-      `Container: ${s.container}\nPeers: ${s.peers ?? "?"}, syncing: ${s.syncing ? "yes" : "no"}\n` +
+      `${s.name}: ${s.container}\nPeers: ${s.peers ?? "?"}, syncing: ${s.syncing ? "yes" : "no"}\n` +
       `Finalized: #${s.local ?? "?"} (network #${s.public ?? "?"}, lag ${s.lag ?? "?"})`,
-    problem: "[DOWN] FLOP node problem",
-    recovered: "[OK] FLOP node recovered",
+    problem: (n) => `[DOWN] FLOP ${n}: problem`,
+    recovered: (n) => `[OK] FLOP ${n}: recovered`,
     labels: (n) => `#${n}: labels changed`,
     state: (n, st) => `#${n}: issue ${st}`,
     linked: "Connected. Commands: /status",
@@ -50,10 +55,10 @@ const TEXT = {
     lag: (n) => `отстаёт от сети на ${n} блоков`,
     stall: (h, m) => `финализация стоит на #${h} дольше ${m} мин`,
     status: (s) =>
-      `Контейнер: ${s.container}\nПиры: ${s.peers ?? "?"}, синхронизация: ${s.syncing ? "идёт" : "нет"}\n` +
+      `${s.name}: ${s.container}\nПиры: ${s.peers ?? "?"}, синхронизация: ${s.syncing ? "идёт" : "нет"}\n` +
       `Финализировано: #${s.local ?? "?"} (сеть #${s.public ?? "?"}, отставание ${s.lag ?? "?"})`,
-    problem: "[СБОЙ] FLOP нода: проблема",
-    recovered: "[OK] FLOP нода снова в порядке",
+    problem: (n) => `[СБОЙ] FLOP ${n}: проблема`,
+    recovered: (n) => `[OK] FLOP ${n}: снова в порядке`,
     labels: (n) => `#${n}: метки изменились`,
     state: (n, st) => `#${n}: issue ${st}`,
     linked: "Подключено. Команды: /status",
@@ -100,57 +105,63 @@ async function finalizedHeight(url) {
   return parseInt((await rpc(url, "chain_getHeader", [hash])).number, 16);
 }
 
-function containerState() {
+function containerState(name) {
   try {
-    return execFileSync("docker", ["inspect", "-f", "{{.State.Status}}", CONTAINER], { encoding: "utf8" }).trim();
+    return execFileSync("docker", ["inspect", "-f", "{{.State.Status}}", name], { encoding: "utf8" }).trim();
   } catch {
     return "missing";
   }
 }
 
-async function nodeStatus() {
-  const s = { container: containerState() };
+async function nodeStatus(node) {
+  const s = { name: node.name, container: containerState(node.container) };
   try {
-    const h = await rpc(LOCAL_RPC, "system_health");
+    const h = await rpc(node.local, "system_health");
     s.peers = h.peers;
     s.syncing = h.isSyncing;
-    s.local = await finalizedHeight(LOCAL_RPC);
+    s.local = await finalizedHeight(node.local);
   } catch (e) {
     s.rpcError = e.message;
   }
   try {
-    s.public = await finalizedHeight(PUBLIC_RPC);
+    s.public = await finalizedHeight(node.reference);
   } catch {}
   if (s.local != null && s.public != null) s.lag = s.public - s.local;
   return s;
 }
 
-function problems(s) {
+function problems(node, s, st) {
   const p = [];
-  if (s.container !== "running") p.push(T.container(CONTAINER, s.container));
+  if (s.container !== "running") p.push(T.container(node.container, s.container));
   else if (s.rpcError) p.push(T.rpcDown(s.rpcError));
   if (s.peers === 0) p.push(T.noPeers);
   if (s.lag != null && s.lag > MAX_LAG) p.push(T.lag(s.lag));
   if (s.local != null) {
-    if (state.lastFinal !== s.local) {
-      state.lastFinal = s.local;
-      state.lastFinalAt = Date.now();
-    } else if (Date.now() - state.lastFinalAt > STALL_SEC * 1000) {
+    if (st.lastFinal !== s.local) {
+      st.lastFinal = s.local;
+      st.lastFinalAt = Date.now();
+    } else if (Date.now() - st.lastFinalAt > STALL_SEC * 1000) {
       p.push(T.stall(s.local, STALL_SEC / 60));
     }
   }
   return p;
 }
 
-async function checkNode() {
-  const s = await nodeStatus();
-  const p = problems(s);
-  const key = p.join("|");
-  if (p.length && key !== state.alert) await send(`<b>${T.problem}</b>\n${p.join("\n")}\n\n${T.status(s)}`);
-  else if (!p.length && state.alert) await send(`<b>${T.recovered}</b>\n${T.status(s)}`);
-  state.alert = key;
+async function checkNodes() {
+  state.nodes ??= {};
+  for (const node of NODES) {
+    const st = (state.nodes[node.name] ??= {});
+    const s = await nodeStatus(node);
+    const p = problems(node, s, st);
+    const key = p.join("|");
+    if (p.length && key !== st.alert) await send(`<b>${T.problem(node.name)}</b>\n${p.join("\n")}\n\n${T.status(s)}`);
+    else if (!p.length && st.alert) await send(`<b>${T.recovered(node.name)}</b>\n${T.status(s)}`);
+    st.alert = key;
+  }
   save();
 }
+
+const statusAll = async () => (await Promise.all(NODES.map(nodeStatus))).map(T.status).join("\n\n");
 
 const gh = (path) => JSON.parse(execFileSync("gh", ["api", path], { encoding: "utf8" }));
 
@@ -193,7 +204,7 @@ async function poll() {
           continue;
         }
         if (from !== CHAT) continue;
-        if (m.text === "/status") await send(T.status(await nodeStatus()));
+        if (m.text === "/status") await send(await statusAll());
         else if (m.text === "/start") await send(T.help);
       }
       state.offset = offset;
@@ -215,6 +226,6 @@ if (!TOKEN) {
   console.error(`TG_TOKEN is missing in ${ENV}`);
   process.exit(1);
 }
-every(60_000, checkNode);
+every(60_000, checkNodes);
 every(300_000, checkIssue);
 poll();
