@@ -1,0 +1,52 @@
+# flop
+
+My tooling for running a FLOP Network validator on Testnet (`flop_testnet`).
+
+The node itself is set up strictly from the official docs:
+
+- prep kit and host check: https://docs.flop.network/testnet-validator-prep/
+- network identity, bootnodes, spec checksum: https://docs.flop.network/networks/testnet
+- releases (chain spec, node kit, validator bundle): https://github.com/flop-labs/network/releases
+
+This repo only holds the small things around it.
+
+## scripts/check.sh
+
+The prep kit host check in one command. It takes a finalized block a few blocks below the local
+head, compares its hash with the public RPC and prints genesis, health, peer ID and the UTC time,
+which is what the operator application asks for.
+
+```sh
+./scripts/check.sh
+```
+
+Needs `curl` and `jq`, and the node RPC on `127.0.0.1:9944`.
+
+## notify/
+
+A Telegram bot that watches the node and tells me when something is wrong:
+
+- container stopped or RPC not answering
+- zero peers
+- finalized height behind the public RPC by more than `MAX_LAG` blocks
+- finality not moving for `STALL_SEC` seconds
+- recovery after any of the above
+- new comments, label changes and state changes on my operator application issue
+
+`/status` returns the current state. The bot answers only the first chat that sends `/start`.
+
+Setup:
+
+1. Create a bot with @BotFather.
+2. `mkdir -p ~/flop/notify && cp notify/.env.example ~/flop/notify/.env && chmod 600 ~/flop/notify/.env`,
+   then put the token in it.
+3. Fill in `notify/flop-notify.service`, copy it to `/etc/systemd/system/` and run
+   `sudo systemctl enable --now flop-notify`.
+4. Send `/start` to the bot.
+
+Node.js 24+, no dependencies. Issue watching uses an authenticated `gh` CLI.
+
+## Notes
+
+- Testnet is early and unscored. Expect resets.
+- Nothing here touches keys. Never commit seeds, keystores, `account.json`, `.env` or node keys.

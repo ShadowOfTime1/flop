@@ -1,0 +1,16 @@
+[Unit]
+Description=FLOP node Telegram alerts
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+User=YOUR_USER
+Group=YOUR_USER
+SupplementaryGroups=docker
+Environment=FLOP_NOTIFY_DIR=/home/YOUR_USER/flop/notify
+ExecStart=/usr/bin/env node /path/to/flop/notify/bot.mjs
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

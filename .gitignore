@@ -1,0 +1,24 @@
+# private notes and agent config
+wiki/
+CLAUDE.md
+AGENTS.md
+.claude/
+
+# secrets and runtime state
+.env
+*.env
+!.env.example
+state.json
+account.json
+*.key
+*.pem
+*.seed
+keystore/
+.join-*.json
+.validator-join.json
+node-key*
+
+# local data
+*.csv
+report*.md
+node_modules/
