@@ -239,6 +239,8 @@ async function checkDigest() {
 const statusAll = async () => (await Promise.all(NODES.map(nodeStatus))).map(T.status).join("\n\n");
 
 const gh = (path) => JSON.parse(execFileSync("gh", ["api", path], { encoding: "utf8" }));
+let ME;
+const me = () => (ME ??= gh("user").login);
 
 async function checkIssue() {
   if (!ISSUE) return;
@@ -253,7 +255,7 @@ async function checkIssue() {
   const comments = gh(`repos/${repo}/issues/${num}/comments?per_page=100`);
   const seen = state.lastComment ?? (comments.at(-1)?.id || 0);
   for (const c of comments) {
-    if (c.id <= seen) continue;
+    if (c.id <= seen || c.user.login === me()) continue;
     const body = c.body.length > 1500 ? c.body.slice(0, 1500) + "..." : c.body;
     await send(`<b>#${num}: ${c.user.login}</b>\n${esc(body)}\n${c.html_url}`);
   }
