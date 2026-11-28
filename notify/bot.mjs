@@ -42,7 +42,7 @@ const TEXT = {
     lag: (n) => `behind the network by ${n} blocks`,
     stall: (h, m) => `finality stuck at #${h} for more than ${m} min`,
     status: (s) =>
-      `${s.name}: ${s.container}\nPeers: ${s.peers ?? "?"}, syncing: ${s.syncing ? "yes" : "no"}\n` +
+      `${s.name}: ${s.container}\nPeers: ${s.peers ?? "?"}, ${s.syncing ? "catching up" : "in sync"}\n` +
       `Finalized: #${s.local ?? "?"} (network #${s.public ?? "?"}, lag ${s.lag ?? "?"})`,
     problem: (n) => `[DOWN] FLOP ${n}: problem`,
     recovered: (n) => `[OK] FLOP ${n}: recovered`,
@@ -64,7 +64,7 @@ const TEXT = {
     lag: (n) => `отстаёт от сети на ${n} блоков`,
     stall: (h, m) => `финализация стоит на #${h} дольше ${m} мин`,
     status: (s) =>
-      `${s.name}: ${s.container}\nПиры: ${s.peers ?? "?"}, синхронизация: ${s.syncing ? "идёт" : "нет"}\n` +
+      `${s.name}: ${s.container}\nПиры: ${s.peers ?? "?"}, ${s.syncing ? "догоняет сеть" : "в синхроне с сетью"}\n` +
       `Финализировано: #${s.local ?? "?"} (сеть #${s.public ?? "?"}, отставание ${s.lag ?? "?"})`,
     problem: (n) => `[СБОЙ] FLOP ${n}: проблема`,
     recovered: (n) => `[OK] FLOP ${n}: снова в порядке`,
