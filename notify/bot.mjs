@@ -46,8 +46,9 @@ const TEXT = {
       `Finalized: #${s.local ?? "?"} (network #${s.public ?? "?"}, lag ${s.lag ?? "?"})`,
     problem: (n) => `[DOWN] FLOP ${n}: problem`,
     recovered: (n) => `[OK] FLOP ${n}: recovered`,
-    labels: (n) => `#${n}: labels changed`,
-    state: (n, st) => `#${n}: issue ${st}`,
+    labels: (n) => `${n}: labels changed`,
+    mine: "mine",
+    state: (n, st) => `${n}: issue ${st}`,
     linked: "Connected. Commands: /status",
     help: "Commands:\n/status - node state\n/digest - fresh evidence for an application update\n/help - this list",
     commands: [["status", "Node state"], ["digest", "Fresh evidence for an application update"], ["help", "List of commands"]],
@@ -68,8 +69,9 @@ const TEXT = {
       `Финализировано: #${s.local ?? "?"} (сеть #${s.public ?? "?"}, отставание ${s.lag ?? "?"})`,
     problem: (n) => `[СБОЙ] FLOP ${n}: проблема`,
     recovered: (n) => `[OK] FLOP ${n}: снова в порядке`,
-    labels: (n) => `#${n}: метки изменились`,
-    state: (n, st) => `#${n}: issue ${st}`,
+    labels: (n) => `${n}: метки изменились`,
+    mine: "наша",
+    state: (n, st) => `${n}: issue ${st}`,
     linked: "Подключено. Команды: /status",
     help: "Команды:\n/status - состояние нод\n/digest - свежая сводка для обновления заявки\n/help - этот список",
     commands: [["status", "Состояние нод"], ["digest", "Свежая сводка для обновления заявки"], ["help", "Список команд"]],
@@ -248,9 +250,10 @@ async function checkIssue(key) {
   const st = (state.issues[key] ??=
     key === ISSUES[0] && state.lastComment ? { labels: state.labels, issueState: state.issueState, lastComment: state.lastComment } : {});
   const issue = gh(`repos/${repo}/issues/${num}`);
+  const tag = `#${num} (${issue.user.login === me() ? T.mine : issue.user.login})`;
   const labels = issue.labels.map((l) => l.name).sort().join(", ");
-  if (st.labels != null && labels !== st.labels) await send(`<b>${T.labels(num)}</b>\n${labels}\n${issue.html_url}`);
-  if (st.issueState != null && issue.state !== st.issueState) await send(`<b>${T.state(num, issue.state)}</b>\n${issue.html_url}`);
+  if (st.labels != null && labels !== st.labels) await send(`<b>${T.labels(tag)}</b>\n${labels}\n${issue.html_url}`);
+  if (st.issueState != null && issue.state !== st.issueState) await send(`<b>${T.state(tag, issue.state)}</b>\n${issue.html_url}`);
   st.labels = labels;
   st.issueState = issue.state;
 
@@ -262,7 +265,7 @@ async function checkIssue(key) {
   for (const c of comments) {
     if (c.id <= (st.lastComment ?? 0) || c.user.login === me()) continue;
     const body = c.body.length > 1500 ? c.body.slice(0, 1500) + "..." : c.body;
-    await send(`<b>#${num}: ${c.user.login}</b>\n${esc(body)}\n${c.html_url}`);
+    await send(`<b>${tag}: ${c.user.login}</b>\n${esc(body)}\n${c.html_url}`);
   }
   if (comments.length) {
     st.lastComment = Math.max(st.lastComment ?? 0, ...comments.map((c) => c.id));
