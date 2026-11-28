@@ -1,4 +1,4 @@
-// Telegram alerts for a FLOP node: node health, finality lag and an operator application issue.
+// Telegram alerts for a FLOP node: node health, finality lag and operator application issues.
 import { readFileSync, writeFileSync, existsSync, statfsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
@@ -19,7 +19,7 @@ function loadEnv() {
 const env = loadEnv();
 const TOKEN = env.TG_TOKEN;
 let CHAT = env.TG_CHAT_ID || "";
-const ISSUE = env.ISSUE || "";
+const ISSUES = (env.ISSUES || env.ISSUE || "").split(",").map((x) => x.trim()).filter(Boolean);
 const DISK_PATHS = (env.DISK_PATHS || "/").split(",").map((x) => x.trim()).filter(Boolean);
 const DISK_MIN_FREE_PCT = Number(env.DISK_MIN_FREE_PCT || 15);
 const DIGEST_HOURS = Number(env.DIGEST_HOURS || 0);
@@ -242,25 +242,37 @@ const gh = (path) => JSON.parse(execFileSync("gh", ["api", path], { encoding: "u
 let ME;
 const me = () => (ME ??= gh("user").login);
 
-async function checkIssue() {
-  if (!ISSUE) return;
-  const [repo, num] = ISSUE.split("#");
+async function checkIssue(key) {
+  const [repo, num] = key.split("#");
+  state.issues ??= {};
+  const st = (state.issues[key] ??=
+    key === ISSUES[0] && state.lastComment ? { labels: state.labels, issueState: state.issueState, lastComment: state.lastComment } : {});
   const issue = gh(`repos/${repo}/issues/${num}`);
   const labels = issue.labels.map((l) => l.name).sort().join(", ");
-  if (state.labels != null && labels !== state.labels) await send(`<b>${T.labels(num)}</b>\n${labels}\n${issue.html_url}`);
-  if (state.issueState != null && issue.state !== state.issueState) await send(`<b>${T.state(num, issue.state)}</b>\n${issue.html_url}`);
-  state.labels = labels;
-  state.issueState = issue.state;
+  if (st.labels != null && labels !== st.labels) await send(`<b>${T.labels(num)}</b>\n${labels}\n${issue.html_url}`);
+  if (st.issueState != null && issue.state !== st.issueState) await send(`<b>${T.state(num, issue.state)}</b>\n${issue.html_url}`);
+  st.labels = labels;
+  st.issueState = issue.state;
 
-  const comments = gh(`repos/${repo}/issues/${num}/comments?per_page=100`);
-  const seen = state.lastComment ?? (comments.at(-1)?.id || 0);
+  if (!st.since) {
+    st.since = new Date().toISOString();
+    return save();
+  }
+  const comments = gh(`repos/${repo}/issues/${num}/comments?per_page=100&since=${st.since}`);
   for (const c of comments) {
-    if (c.id <= seen || c.user.login === me()) continue;
+    if (c.id <= (st.lastComment ?? 0) || c.user.login === me()) continue;
     const body = c.body.length > 1500 ? c.body.slice(0, 1500) + "..." : c.body;
     await send(`<b>#${num}: ${c.user.login}</b>\n${esc(body)}\n${c.html_url}`);
   }
-  state.lastComment = comments.at(-1)?.id || seen;
+  if (comments.length) {
+    st.lastComment = Math.max(st.lastComment ?? 0, ...comments.map((c) => c.id));
+    st.since = comments.at(-1).created_at;
+  }
   save();
+}
+
+async function checkIssues() {
+  for (const key of ISSUES) await checkIssue(key);
 }
 
 // The first chat that sends /start becomes the owner; everyone else is ignored.
@@ -307,7 +319,7 @@ if (!TOKEN) {
 tg("setMyCommands", { commands: T.commands.map(([command, description]) => ({ command, description })) })
   .catch((e) => console.error("setMyCommands:", e.message));
 every(60_000, checkNodes);
-every(300_000, checkIssue);
+every(300_000, checkIssues);
 every(600_000, checkDisk);
 every(600_000, checkDigest);
 poll();
