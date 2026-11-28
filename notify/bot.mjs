@@ -22,6 +22,7 @@ let CHAT = env.TG_CHAT_ID || "";
 const ISSUES = (env.ISSUES || env.ISSUE || "").split(",").map((x) => x.trim()).filter(Boolean);
 const DISK_PATHS = (env.DISK_PATHS || "/").split(",").map((x) => x.trim()).filter(Boolean);
 const DISK_MIN_FREE_PCT = Number(env.DISK_MIN_FREE_PCT || 15);
+const JOIN_STATUS = env.JOIN_STATUS || "";
 const DIGEST_HOURS = Number(env.DIGEST_HOURS || 0);
 const MAX_LAG = Number(env.MAX_LAG || 30);
 const STALL_SEC = Number(env.STALL_SEC || 300);
@@ -56,6 +57,7 @@ const TEXT = {
     diskLow: "[DISK] free space is low",
     diskOk: "[OK] disk space is fine again",
     digest: "Digest for the application update",
+    join: (j) => `Join: ${j.phase}${j.failedStep ? `, step ${j.failedStep}` : ""}${j.errorClass ? `, ${j.errorClass}` : ""}`,
     uptime: (c, since, restarts) => `${c}: up since ${since}, restarts ${restarts}`,
   },
   ru: {
@@ -79,6 +81,7 @@ const TEXT = {
     diskLow: "[ДИСК] мало свободного места",
     diskOk: "[OK] места на диске снова достаточно",
     digest: "Сводка для обновления заявки",
+    join: (j) => `Join: ${j.phase}${j.failedStep ? `, шаг ${j.failedStep}` : ""}${j.errorClass ? `, ${j.errorClass}` : ""}`,
     uptime: (c, since, restarts) => `${c}: работает с ${since}, рестартов ${restarts}`,
   },
 };
@@ -238,7 +241,29 @@ async function checkDigest() {
   save();
 }
 
-const statusAll = async () => (await Promise.all(NODES.map(nodeStatus))).map(T.status).join("\n\n");
+function joinStatus() {
+  if (!JOIN_STATUS) return null;
+  try {
+    return JSON.parse(readFileSync(JOIN_STATUS, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+async function checkJoin() {
+  const j = joinStatus();
+  if (!j) return;
+  const key = [j.phase, j.failedStep, j.errorClass].join("|");
+  if (state.join != null && key !== state.join) await send(`<b>${esc(T.join(j))}</b>`);
+  state.join = key;
+  save();
+}
+
+const statusAll = async () => {
+  const text = (await Promise.all(NODES.map(nodeStatus))).map(T.status).join("\n\n");
+  const j = joinStatus();
+  return j ? `${text}\n\n${esc(T.join(j))}` : text;
+};
 
 const gh = (path) => JSON.parse(execFileSync("gh", ["api", path], { encoding: "utf8" }));
 let ME;
@@ -322,6 +347,7 @@ if (!TOKEN) {
 tg("setMyCommands", { commands: T.commands.map(([command, description]) => ({ command, description })) })
   .catch((e) => console.error("setMyCommands:", e.message));
 every(60_000, checkNodes);
+every(60_000, checkJoin);
 every(300_000, checkIssues);
 every(600_000, checkDisk);
 every(600_000, checkDigest);

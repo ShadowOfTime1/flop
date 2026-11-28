@@ -33,6 +33,7 @@ A Telegram bot that watches the node and tells me when something is wrong:
 - finality not moving for `STALL_SEC` seconds
 - recovery after any of the above
 - new comments from others (my own are skipped), label changes and state changes on my operator application issue and any others I list
+- `flop validator join` phase changes, read from `.join-status.json`
 
 `/help` lists the commands (they also show up in the Telegram command menu). `/status` returns the current state. `/digest` returns fresh evidence for a progress note on the application (common finalized hash per node vs the reference, uptime and restarts, peer ID, disk), and `DIGEST_HOURS` sends it on a schedule. The bot also warns when free disk drops below `DISK_MIN_FREE_PCT`. The bot answers only the first chat that sends `/start`.
 
