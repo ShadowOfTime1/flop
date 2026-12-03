@@ -24,6 +24,8 @@ const DISK_PATHS = (env.DISK_PATHS || "/").split(",").map((x) => x.trim()).filte
 const DISK_MIN_FREE_PCT = Number(env.DISK_MIN_FREE_PCT || 15);
 const JOIN_STATUS = env.JOIN_STATUS || "";
 const DIGEST_HOURS = Number(env.DIGEST_HOURS || 0);
+// VALIDATOR: "node name|SS58 address" of a validator run by one of NODES
+const [VAL_NODE, VAL_ADDR] = (env.VALIDATOR || "").split("|").map((x) => x.trim());
 const MAX_LAG = Number(env.MAX_LAG || 30);
 const STALL_SEC = Number(env.STALL_SEC || 300);
 // NODES: "name|container|local rpc|reference rpc[|max lag|stall sec]", several separated by ";"
@@ -51,12 +53,14 @@ const TEXT = {
     mine: "mine",
     state: (n, st) => `${n}: issue ${st}`,
     linked: "Connected. Commands: /status",
-    help: "Commands:\n/status - node state\n/digest - fresh evidence for an application update\n/help - this list",
-    commands: [["status", "Node state"], ["digest", "Fresh evidence for an application update"], ["help", "List of commands"]],
+    help: "Commands:\n/status - node state\n/digest - daily digest\n/help - this list",
+    commands: [["status", "Node state"], ["digest", "Daily digest"], ["help", "List of commands"]],
     disk: (p, free, total) => `disk ${p}: ${free} GB free of ${total} GB`,
     diskLow: "[DISK] free space is low",
     diskOk: "[OK] disk space is fine again",
-    digest: "Digest for the application update",
+    digest: "Daily digest",
+    validator: (n, active, blocks) =>
+      `${n}: validator ${active == null ? "?" : active ? "in the active set" : "NOT in the active set"}, blocks prepared in 24 h: ${blocks ?? "?"}`,
     join: (j) => `Join: ${j.phase}${j.failedStep ? `, step ${j.failedStep}` : ""}${j.errorClass ? `, ${j.errorClass}` : ""}`,
     uptime: (c, since, restarts) => `${c}: up since ${since}, restarts ${restarts}`,
   },
@@ -75,12 +79,14 @@ const TEXT = {
     mine: "наша",
     state: (n, st) => `${n}: issue ${st}`,
     linked: "Подключено. Команды: /status",
-    help: "Команды:\n/status - состояние нод\n/digest - свежая сводка для обновления заявки\n/help - этот список",
-    commands: [["status", "Состояние нод"], ["digest", "Свежая сводка для обновления заявки"], ["help", "Список команд"]],
+    help: "Команды:\n/status - состояние нод\n/digest - ежедневная сводка\n/help - этот список",
+    commands: [["status", "Состояние нод"], ["digest", "Ежедневная сводка"], ["help", "Список команд"]],
     disk: (p, free, total) => `диск ${p}: свободно ${free} из ${total} ГБ`,
     diskLow: "[ДИСК] мало свободного места",
     diskOk: "[OK] места на диске снова достаточно",
-    digest: "Сводка для обновления заявки",
+    digest: "Ежедневная сводка",
+    validator: (n, active, blocks) =>
+      `${n}: валидатор ${active == null ? "?" : active ? "в активном наборе" : "НЕ в активном наборе"}, подготовлено блоков за 24 ч: ${blocks ?? "?"}`,
     join: (j) => `Join: ${j.phase}${j.failedStep ? `, шаг ${j.failedStep}` : ""}${j.errorClass ? `, ${j.errorClass}` : ""}`,
     uptime: (c, since, restarts) => `${c}: работает с ${since}, рестартов ${restarts}`,
   },
@@ -212,12 +218,40 @@ async function finalizedHash(url, height) {
   return rpc(url, "chain_getBlockHash", [height]);
 }
 
-// Fresh evidence for a progress note: per node a common finalized height checked against the reference.
+const SESSION_VALIDATORS = "0xcec5070d609dd3497f72bde07fc96ba088dcde934c658227ee1dfafcd6e16903";
+const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+// SS58 address to the hex public key it carries (1 or 2 byte network prefix, 2 byte checksum).
+function ss58Key(addr) {
+  let n = 0n;
+  for (const c of addr) n = n * 58n + BigInt(B58.indexOf(c));
+  let hex = n.toString(16);
+  if (hex.length % 2) hex = "0" + hex;
+  const prefix = parseInt(hex.slice(0, 2), 16) < 64 ? 2 : 4;
+  return hex.slice(prefix, prefix + 64);
+}
+
+async function validatorLine(node) {
+  let active = null;
+  let blocks = null;
+  try {
+    const raw = await rpc(node.local, "state_getStorage", [SESSION_VALIDATORS]);
+    active = raw.includes(ss58Key(VAL_ADDR));
+  } catch {}
+  try {
+    const out = execFileSync("sh", ["-c", 'docker logs --since 24h "$1" 2>&1 | grep -c "Pre-sealed block" || true', "sh", node.container], { encoding: "utf8" });
+    blocks = Number(out.trim());
+  } catch {}
+  return T.validator(node.name, active, blocks);
+}
+
+// Per node a common finalized height checked against the reference, uptime, validator state and disk.
 async function digest() {
   const out = [`<b>${T.digest}</b> (${new Date().toISOString().slice(0, 19)}Z)`];
   for (const node of NODES) {
     const s = await nodeStatus(node);
     out.push("", T.status(s), uptime(node.container));
+    if (VAL_ADDR && node.name === VAL_NODE) out.push(await validatorLine(node));
     if (s.local != null && s.public != null) {
       const h = Math.min(s.local, s.public) - 5;
       try {
