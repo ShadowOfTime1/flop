@@ -75,6 +75,9 @@ const TEXT = {
     lowShare: (n) => `[DOWN] FLOP ${n}: validator prepares far fewer blocks than its share`,
     shareOk: (n) => `[OK] FLOP ${n}: validator block share is normal again`,
     release: "New FLOP release",
+    canon: (ok, all, h) => `of ${all} own blocks in ${h} h, ${ok} made it into the finalized chain (lost ${all ? ((100 * (all - ok)) / all).toFixed(1) : 0}%)`,
+    lostHigh: (n) => `[DOWN] FLOP ${n}: many own blocks are lost (not in the finalized chain)`,
+    lostOk: (n) => `[OK] FLOP ${n}: own block loss is normal again`,
     wdRestart: (n, lag, dry) => `[RESTART] FLOP ${n}: node stopped following the chain (${lag == null ? "no height in logs or RPC" : `behind by ${lag} blocks`}), ${dry ? "dry run, NOT restarting" : "restarting the container"}`,
     wdDone: (n, ok, err) => (ok ? `[RESTART] FLOP ${n}: container restarted, waiting for it to catch up` : `[DOWN] FLOP ${n}: restart failed: ${err}`),
     wdExhausted: (n, k, h) => `[DOWN] FLOP ${n}: node still stuck after ${k} automatic restarts in ${h} h, no more restarts until it recovers. Needs a human.`,
@@ -114,6 +117,9 @@ const TEXT = {
     lowShare: (n) => `[СБОЙ] FLOP ${n}: валидатор готовит заметно меньше блоков, чем положено по доле`,
     shareOk: (n) => `[OK] FLOP ${n}: доля блоков валидатора снова в норме`,
     release: "Новый релиз FLOP",
+    canon: (ok, all, h) => `из ${all} своих блоков за ${h} ч в финализированную цепь попало ${ok} (потеряно ${all ? ((100 * (all - ok)) / all).toFixed(1) : 0}%)`,
+    lostHigh: (n) => `[СБОЙ] FLOP ${n}: много своих блоков теряется (не попали в финализированную цепь)`,
+    lostOk: (n) => `[OK] FLOP ${n}: потери своих блоков снова в норме`,
     wdRestart: (n, lag, dry) => `[ПЕРЕЗАПУСК] FLOP ${n}: нода перестала идти за сетью (${lag == null ? "высоты нет ни в логах, ни в RPC" : `отстала на ${lag} блоков`}), ${dry ? "тестовый режим, НЕ перезапускаю" : "перезапускаю контейнер"}`,
     wdDone: (n, ok, err) => (ok ? `[ПЕРЕЗАПУСК] FLOP ${n}: контейнер перезапущен, ждём, пока догонит сеть` : `[СБОЙ] FLOP ${n}: перезапуск не удался: ${err}`),
     wdExhausted: (n, k, h) => `[СБОЙ] FLOP ${n}: нода всё ещё стоит после ${k} автоперезапусков за ${h} ч, больше не перезапускаю, пока не восстановится. Нужен человек.`,
@@ -288,7 +294,10 @@ async function validatorLine(node) {
   const set = await activeSet(node);
   const line = T.validator(node.name, set?.active ?? null, blocksSince(node, "24h"));
   const sh = state.valShare;
-  return sh ? `${line}\n${T.share(sh.got, sh.expected, sh.hours)}` : line;
+  const out = sh ? [line, T.share(sh.got, sh.expected, sh.hours)] : [line];
+  const day = (state.valCanon || []).filter((x) => Date.now() - x.t < 24 * 3600_000);
+  if (day.length) out.push(T.canon(day.filter((x) => x.ok).length, day.length, 24));
+  return out.join("\n");
 }
 
 // Alerts when our validator leaves or rejoins the active set, and when it stops preparing blocks.
@@ -310,8 +319,54 @@ async function checkValidator() {
       state.valSilent = silent;
     }
     await checkShare(node, set.size);
+    await checkCanonical(node);
   } else state.valSamples = [];
   save();
+}
+
+// Own blocks ("Pre-sealed ... Hash now 0x...") checked against the canonical hash at their height once finalized.
+// A lost block is one that some other block replaced. Alerts when over 20% of the last 6 h are lost (at least 30
+// blocks), clears under 12%.
+async function checkCanonical(node) {
+  const now = Date.now();
+  const since = new Date(state.valSealedAt || now - 600_000).toISOString();
+  let out = "";
+  try {
+    out = execFileSync("sh", ["-c", 'docker logs --since "$2" "$1" 2>&1 | grep "Pre-sealed block for proposal" || true', "sh", node.container, since], { encoding: "utf8", maxBuffer: 16 << 20 });
+  } catch {
+    return;
+  }
+  state.valSealedAt = now;
+  state.valPending ??= [];
+  const known = new Set(state.valPending.map((x) => x.hash));
+  for (const m of out.matchAll(/proposal at (\d+)\. Hash now (0x[0-9a-f]+)/g)) {
+    if (!known.has(m[2])) state.valPending.push({ n: Number(m[1]), hash: m[2], t: now });
+  }
+  let fin;
+  try {
+    fin = await finalizedHeight(node.local);
+  } catch {
+    return;
+  }
+  state.valCanon = (state.valCanon || []).filter((x) => now - x.t < 24 * 3600_000);
+  const ready = state.valPending.filter((x) => x.n <= fin);
+  for (const x of ready) {
+    try {
+      x.ok = (await rpc(node.local, "chain_getBlockHash", [x.n])) === x.hash;
+    } catch {
+      return;
+    }
+    state.valCanon.push({ t: x.t, ok: x.ok });
+  }
+  state.valPending = state.valPending.filter((x) => x.n > fin);
+  const six = state.valCanon.filter((x) => now - x.t < 6 * 3600_000);
+  if (six.length < 30) return;
+  const lost = six.filter((x) => !x.ok).length / six.length;
+  const high = state.valLostHigh ? lost > 0.12 : lost > 0.2;
+  const text = T.canon(six.length - six.filter((x) => !x.ok).length, six.length, 6);
+  if (high && !state.valLostHigh) await send(`<b>${T.lostHigh(node.name)}</b>\n${text}`);
+  else if (!high && state.valLostHigh) await send(`<b>${T.lostOk(node.name)}</b>\n${text}`);
+  state.valLostHigh = high;
 }
 
 // Compares blocks we prepared over the last ~6 h with what our share of the finalized blocks would give,
