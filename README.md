@@ -35,7 +35,7 @@ A Telegram bot that watches the node and tells me when something is wrong:
 - new comments from others (my own are skipped), label changes and state changes on my operator application issue and any others I list
 - `flop validator join` phase changes, read from `.join-status.json`
 
-`/help` lists the commands (they also show up in the Telegram command menu). `/status` returns the current state. `/digest` returns a daily digest (common finalized hash per node vs the reference, uptime and restarts, peer ID, disk; with `VALIDATOR` set, also whether that validator is in the active set and how many blocks it prepared in 24 h), and `DIGEST_HOURS` sends it on a schedule. The bot also warns when free disk drops below `DISK_MIN_FREE_PCT`. The bot answers only the first chat that sends `/start`.
+`/help` lists the commands (they also show up in the Telegram command menu). `/status` returns the current state. `/digest` returns a daily digest (common finalized hash per node vs the reference, uptime and restarts, peer ID, disk; with `VALIDATOR` set, also whether that validator is in the active set and how many blocks it prepared in 24 h), and `DIGEST_HOURS` sends it on a schedule. The bot also warns when free disk drops below `DISK_MIN_FREE_PCT`, and with `VALIDATOR` set, when the validator leaves the active set or prepares no blocks for about 20 expected turns (at least 30 minutes). The bot answers only the first chat that sends `/start`.
 
 Setup:
 

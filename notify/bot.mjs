@@ -61,6 +61,10 @@ const TEXT = {
     digest: "Daily digest",
     validator: (n, active, blocks) =>
       `${n}: validator ${active == null ? "?" : active ? "in the active set" : "NOT in the active set"}, blocks prepared in 24 h: ${blocks ?? "?"}`,
+    valOut: (n) => `[DOWN] FLOP ${n}: validator dropped out of the active set`,
+    valIn: (n) => `[OK] FLOP ${n}: validator is in the active set`,
+    noBlocks: (n, min) => `[DOWN] FLOP ${n}: validator prepared no blocks in ${min} min`,
+    blocksOk: (n) => `[OK] FLOP ${n}: validator prepares blocks again`,
     join: (j) => `Join: ${j.phase}${j.failedStep ? `, step ${j.failedStep}` : ""}${j.errorClass ? `, ${j.errorClass}` : ""}`,
     uptime: (c, since, restarts) => `${c}: up since ${since}, restarts ${restarts}`,
   },
@@ -87,6 +91,10 @@ const TEXT = {
     digest: "Ежедневная сводка",
     validator: (n, active, blocks) =>
       `${n}: валидатор ${active == null ? "?" : active ? "в активном наборе" : "НЕ в активном наборе"}, подготовлено блоков за 24 ч: ${blocks ?? "?"}`,
+    valOut: (n) => `[СБОЙ] FLOP ${n}: валидатор выпал из активного набора`,
+    valIn: (n) => `[OK] FLOP ${n}: валидатор в активном наборе`,
+    noBlocks: (n, min) => `[СБОЙ] FLOP ${n}: валидатор не подготовил ни одного блока за ${min} мин`,
+    blocksOk: (n) => `[OK] FLOP ${n}: валидатор снова готовит блоки`,
     join: (j) => `Join: ${j.phase}${j.failedStep ? `, шаг ${j.failedStep}` : ""}${j.errorClass ? `, ${j.errorClass}` : ""}`,
     uptime: (c, since, restarts) => `${c}: работает с ${since}, рестартов ${restarts}`,
   },
@@ -231,18 +239,52 @@ function ss58Key(addr) {
   return hex.slice(prefix, prefix + 64);
 }
 
+// Active set as a SCALE Vec<AccountId32>: { size, active } for our validator, or null when unreadable.
+async function activeSet(node) {
+  try {
+    const hex = (await rpc(node.local, "state_getStorage", [SESSION_VALIDATORS])).slice(2);
+    const b = parseInt(hex.slice(0, 2), 16);
+    const size = (b & 3) === 0 ? b >> 2 : (b & 3) === 1 ? parseInt(hex.slice(2, 4) + hex.slice(0, 2), 16) >> 2 : null;
+    return { size, active: hex.includes(ss58Key(VAL_ADDR)) };
+  } catch {
+    return null;
+  }
+}
+
+function blocksSince(node, since) {
+  try {
+    const out = execFileSync("sh", ["-c", 'docker logs --since "$2" "$1" 2>&1 | grep -c "Pre-sealed block" || true', "sh", node.container, since], { encoding: "utf8" });
+    return Number(out.trim());
+  } catch {
+    return null;
+  }
+}
+
 async function validatorLine(node) {
-  let active = null;
-  let blocks = null;
-  try {
-    const raw = await rpc(node.local, "state_getStorage", [SESSION_VALIDATORS]);
-    active = raw.includes(ss58Key(VAL_ADDR));
-  } catch {}
-  try {
-    const out = execFileSync("sh", ["-c", 'docker logs --since 24h "$1" 2>&1 | grep -c "Pre-sealed block" || true', "sh", node.container], { encoding: "utf8" });
-    blocks = Number(out.trim());
-  } catch {}
-  return T.validator(node.name, active, blocks);
+  const set = await activeSet(node);
+  return T.validator(node.name, set?.active ?? null, blocksSince(node, "24h"));
+}
+
+// Alerts when our validator leaves or rejoins the active set, and when it stops preparing blocks.
+// The silence window grows with the set: about 20 expected turns, at least 30 minutes.
+async function checkValidator() {
+  const node = NODES.find((n) => n.name === VAL_NODE);
+  if (!VAL_ADDR || !node) return;
+  const set = await activeSet(node);
+  if (!set) return;
+  if (state.valActive != null && set.active !== state.valActive) await send(`<b>${set.active ? T.valIn(node.name) : T.valOut(node.name)}</b>`);
+  state.valActive = set.active;
+  if (set.active) {
+    const min = Math.max(30, Math.ceil(((set.size || 60) * 20) / 60));
+    const n = blocksSince(node, `${min}m`);
+    if (n != null) {
+      const silent = n === 0;
+      if (silent && !state.valSilent) await send(`<b>${T.noBlocks(node.name, min)}</b>`);
+      else if (!silent && state.valSilent) await send(`<b>${T.blocksOk(node.name)}</b>`);
+      state.valSilent = silent;
+    }
+  }
+  save();
 }
 
 // Per node a common finalized height checked against the reference, uptime, validator state and disk.
@@ -382,6 +424,7 @@ tg("setMyCommands", { commands: T.commands.map(([command, description]) => ({ co
   .catch((e) => console.error("setMyCommands:", e.message));
 every(60_000, checkNodes);
 every(60_000, checkJoin);
+every(300_000, checkValidator);
 every(300_000, checkIssues);
 every(600_000, checkDisk);
 every(600_000, checkDigest);
