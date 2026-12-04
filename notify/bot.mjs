@@ -2,6 +2,7 @@
 import { readFileSync, writeFileSync, existsSync, statfsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
+import * as wd from "./watchdog.mjs";
 
 const DIR = process.env.FLOP_NOTIFY_DIR || new URL(".", import.meta.url).pathname;
 const ENV = join(DIR, ".env");
@@ -24,6 +25,9 @@ const DISK_PATHS = (env.DISK_PATHS || "/").split(",").map((x) => x.trim()).filte
 const DISK_MIN_FREE_PCT = Number(env.DISK_MIN_FREE_PCT || 15);
 const JOIN_STATUS = env.JOIN_STATUS || "";
 const DIGEST_HOURS = Number(env.DIGEST_HOURS || 0);
+const DIGEST_AT = env.DIGEST_AT || ""; // "HH:MM" UTC, daily; replaces DIGEST_HOURS
+const WATCHDOG = (env.WATCHDOG || "").split(",").map((x) => x.trim()).filter(Boolean);
+const WATCHDOG_DRY = env.WATCHDOG_DRY === "1";
 // VALIDATOR: "node name|SS58 address" of a validator run by one of NODES
 const [VAL_NODE, VAL_ADDR] = (env.VALIDATOR || "").split("|").map((x) => x.trim());
 const RELEASES = (env.RELEASES || "").split(",").map((x) => x.trim()).filter(Boolean);
@@ -71,6 +75,10 @@ const TEXT = {
     lowShare: (n) => `[DOWN] FLOP ${n}: validator prepares far fewer blocks than its share`,
     shareOk: (n) => `[OK] FLOP ${n}: validator block share is normal again`,
     release: "New FLOP release",
+    wdRestart: (n, lag, dry) => `[RESTART] FLOP ${n}: node stopped following the chain (${lag == null ? "no height in logs or RPC" : `behind by ${lag} blocks`}), ${dry ? "dry run, NOT restarting" : "restarting the container"}`,
+    wdDone: (n, ok, err) => (ok ? `[RESTART] FLOP ${n}: container restarted, waiting for it to catch up` : `[DOWN] FLOP ${n}: restart failed: ${err}`),
+    wdExhausted: (n, k, h) => `[DOWN] FLOP ${n}: node still stuck after ${k} automatic restarts in ${h} h, no more restarts until it recovers. Needs a human.`,
+    wdEvidence: (dir) => `logs and thread stacks saved to ${dir}`,
     image: (img) => `New image tag ${img}`,
     join: (j) => `Join: ${j.phase}${j.failedStep ? `, step ${j.failedStep}` : ""}${j.errorClass ? `, ${j.errorClass}` : ""}`,
     uptime: (c, since, restarts) => `${c}: up since ${since}, restarts ${restarts}`,
@@ -106,6 +114,10 @@ const TEXT = {
     lowShare: (n) => `[СБОЙ] FLOP ${n}: валидатор готовит заметно меньше блоков, чем положено по доле`,
     shareOk: (n) => `[OK] FLOP ${n}: доля блоков валидатора снова в норме`,
     release: "Новый релиз FLOP",
+    wdRestart: (n, lag, dry) => `[ПЕРЕЗАПУСК] FLOP ${n}: нода перестала идти за сетью (${lag == null ? "высоты нет ни в логах, ни в RPC" : `отстала на ${lag} блоков`}), ${dry ? "тестовый режим, НЕ перезапускаю" : "перезапускаю контейнер"}`,
+    wdDone: (n, ok, err) => (ok ? `[ПЕРЕЗАПУСК] FLOP ${n}: контейнер перезапущен, ждём, пока догонит сеть` : `[СБОЙ] FLOP ${n}: перезапуск не удался: ${err}`),
+    wdExhausted: (n, k, h) => `[СБОЙ] FLOP ${n}: нода всё ещё стоит после ${k} автоперезапусков за ${h} ч, больше не перезапускаю, пока не восстановится. Нужен человек.`,
+    wdEvidence: (dir) => `логи и стеки потоков сохранены в ${dir}`,
     image: (img) => `Новый тег образа ${img}`,
     join: (j) => `Join: ${j.phase}${j.failedStep ? `, шаг ${j.failedStep}` : ""}${j.errorClass ? `, ${j.errorClass}` : ""}`,
     uptime: (c, since, restarts) => `${c}: работает с ${since}, рестартов ${restarts}`,
@@ -302,7 +314,8 @@ async function checkValidator() {
   save();
 }
 
-// Compares blocks we prepared over the last ~6 h with what our 1/size share of the finalized blocks would give.
+// Compares blocks we prepared over the last ~6 h with what our share of the finalized blocks would give,
+// using the active set size of each 5-minute interval.
 // Alerts below half of the expected count, clears at 80%, so one slow hour does not flap.
 const SHARE_WINDOW = 6 * 3600_000;
 async function checkShare(node, size) {
@@ -315,11 +328,17 @@ async function checkShare(node, size) {
   }
   const now = Date.now();
   state.valSamples = (state.valSamples || []).filter((x) => now - x.t <= SHARE_WINDOW);
-  state.valSamples.push({ t: now, h });
+  state.valSamples.push({ t: now, h, size });
   const first = state.valSamples[0];
   if (now - first.t < SHARE_WINDOW - 600_000) return;
   const got = blocksSince(node, new Date(first.t).toISOString());
-  const expected = Math.round((h - first.h) / size);
+  // Each interval counts with the set size seen at its end, so a growing set lowers the expectation as it grows.
+  let exp = 0;
+  for (let i = 1; i < state.valSamples.length; i++) {
+    const a = state.valSamples[i - 1], b = state.valSamples[i];
+    exp += (b.h - a.h) / (b.size || size);
+  }
+  const expected = Math.round(exp);
   if (got == null || expected < 20) return;
   state.valShare = { got, expected, hours: Math.round((now - first.t) / 3600_000) };
   const low = state.valLow ? got < expected * 0.8 : got < expected * 0.5;
@@ -351,6 +370,17 @@ async function digest() {
 }
 
 async function checkDigest() {
+  if (DIGEST_AT) {
+    const day = new Date().toISOString().slice(0, 10);
+    const due = new Date().toISOString().slice(11, 16) >= DIGEST_AT;
+    // On the first run after switching, a time already past today waits for tomorrow.
+    if (state.digestDay == null) state.digestDay = due ? day : "";
+    else if (due && state.digestDay !== day) {
+      state.digestDay = day;
+      await send(await digest());
+    }
+    return save();
+  }
   if (!DIGEST_HOURS) return;
   if (state.digestAt && Date.now() - state.digestAt < DIGEST_HOURS * 3600_000) return;
   if (state.digestAt) await send(await digest());
@@ -414,6 +444,46 @@ async function checkIssue(key) {
     st.since = comments.at(-1).created_at;
   }
   save();
+}
+
+// Watchdog for nodes in WATCHDOG: see watchdog.mjs for the rules. Height comes from the node log, then from its RPC.
+let wdBusy = false;
+async function checkWatchdog() {
+  if (wdBusy) return;
+  wdBusy = true;
+  try {
+    state.watchdog ??= {};
+    for (const node of NODES.filter((n) => WATCHDOG.includes(n.name))) {
+      const w = (state.watchdog[node.name] ??= {});
+      const info = await wd.containerInfo(node.container);
+      let local = await wd.logFinalized(node.container);
+      if (local == null) local = await finalizedHeight(node.local).catch(() => null);
+      const ref = await finalizedHeight(node.reference).catch(() => null);
+      const now = Date.now();
+      const action = wd.decide(w, { ...info, local, ref }, now);
+      save();
+      if (action === "exhausted") await send(`<b>${T.wdExhausted(node.name, w.restarts.length, wd.DEFAULTS.windowMs / 3600_000)}</b>`);
+      if (action !== "restart") continue;
+      await send(`<b>${T.wdRestart(node.name, w.lag, WATCHDOG_DRY)}</b>\nlocal #${local ?? "?"}, reference #${ref}`);
+      const dir = join(DIR, "incidents", `${new Date(now).toISOString().replace(/[:.]/g, "-")}-${node.name}`);
+      const note = `node ${node.name} container ${node.container}\nlocal finalized ${local}\nreference finalized ${ref}\nlag ${w.lag}\ndry ${WATCHDOG_DRY}`;
+      await wd.collectEvidence(dir, "before", node.container, info.pid, note);
+      let done;
+      if (WATCHDOG_DRY) done = "";
+      else {
+        try {
+          await wd.restartContainer(node.container);
+          done = `<b>${T.wdDone(node.name, true)}</b>\n`;
+        } catch (e) {
+          done = `<b>${T.wdDone(node.name, false, esc(e.message.slice(0, 300)))}</b>\n`;
+        }
+      }
+      await wd.collectEvidence(dir, "after", node.container);
+      await send(done + T.wdEvidence(dir));
+    }
+  } finally {
+    wdBusy = false;
+  }
 }
 
 // New releases and assets in RELEASES ("owner/repo" or "owner/repo:prefix1|prefix2"), new version tags of IMAGES on ghcr.io.
@@ -494,6 +564,7 @@ if (!TOKEN) {
 }
 tg("setMyCommands", { commands: T.commands.map(([command, description]) => ({ command, description })) })
   .catch((e) => console.error("setMyCommands:", e.message));
+every(30_000, checkWatchdog);
 every(60_000, checkNodes);
 every(60_000, checkJoin);
 every(300_000, checkValidator);
