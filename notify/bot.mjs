@@ -26,6 +26,8 @@ const JOIN_STATUS = env.JOIN_STATUS || "";
 const DIGEST_HOURS = Number(env.DIGEST_HOURS || 0);
 // VALIDATOR: "node name|SS58 address" of a validator run by one of NODES
 const [VAL_NODE, VAL_ADDR] = (env.VALIDATOR || "").split("|").map((x) => x.trim());
+const RELEASES = (env.RELEASES || "").split(",").map((x) => x.trim()).filter(Boolean);
+const IMAGES = (env.IMAGES || "").split(",").map((x) => x.trim()).filter(Boolean);
 const MAX_LAG = Number(env.MAX_LAG || 30);
 const STALL_SEC = Number(env.STALL_SEC || 300);
 // NODES: "name|container|local rpc|reference rpc[|max lag|stall sec]", several separated by ";"
@@ -65,6 +67,11 @@ const TEXT = {
     valIn: (n) => `[OK] FLOP ${n}: validator is in the active set`,
     noBlocks: (n, min) => `[DOWN] FLOP ${n}: validator prepared no blocks in ${min} min`,
     blocksOk: (n) => `[OK] FLOP ${n}: validator prepares blocks again`,
+    share: (got, exp, h) => `${got} blocks in ${h} h, about ${exp} expected for our share of the set`,
+    lowShare: (n) => `[DOWN] FLOP ${n}: validator prepares far fewer blocks than its share`,
+    shareOk: (n) => `[OK] FLOP ${n}: validator block share is normal again`,
+    release: "New FLOP release",
+    image: (img) => `New image tag ${img}`,
     join: (j) => `Join: ${j.phase}${j.failedStep ? `, step ${j.failedStep}` : ""}${j.errorClass ? `, ${j.errorClass}` : ""}`,
     uptime: (c, since, restarts) => `${c}: up since ${since}, restarts ${restarts}`,
   },
@@ -95,6 +102,11 @@ const TEXT = {
     valIn: (n) => `[OK] FLOP ${n}: валидатор в активном наборе`,
     noBlocks: (n, min) => `[СБОЙ] FLOP ${n}: валидатор не подготовил ни одного блока за ${min} мин`,
     blocksOk: (n) => `[OK] FLOP ${n}: валидатор снова готовит блоки`,
+    share: (got, exp, h) => `${got} блоков за ${h} ч, по доле в наборе ожидается около ${exp}`,
+    lowShare: (n) => `[СБОЙ] FLOP ${n}: валидатор готовит заметно меньше блоков, чем положено по доле`,
+    shareOk: (n) => `[OK] FLOP ${n}: доля блоков валидатора снова в норме`,
+    release: "Новый релиз FLOP",
+    image: (img) => `Новый тег образа ${img}`,
     join: (j) => `Join: ${j.phase}${j.failedStep ? `, шаг ${j.failedStep}` : ""}${j.errorClass ? `, ${j.errorClass}` : ""}`,
     uptime: (c, since, restarts) => `${c}: работает с ${since}, рестартов ${restarts}`,
   },
@@ -262,7 +274,9 @@ function blocksSince(node, since) {
 
 async function validatorLine(node) {
   const set = await activeSet(node);
-  return T.validator(node.name, set?.active ?? null, blocksSince(node, "24h"));
+  const line = T.validator(node.name, set?.active ?? null, blocksSince(node, "24h"));
+  const sh = state.valShare;
+  return sh ? `${line}\n${T.share(sh.got, sh.expected, sh.hours)}` : line;
 }
 
 // Alerts when our validator leaves or rejoins the active set, and when it stops preparing blocks.
@@ -283,8 +297,35 @@ async function checkValidator() {
       else if (!silent && state.valSilent) await send(`<b>${T.blocksOk(node.name)}</b>`);
       state.valSilent = silent;
     }
-  }
+    await checkShare(node, set.size);
+  } else state.valSamples = [];
   save();
+}
+
+// Compares blocks we prepared over the last ~6 h with what our 1/size share of the finalized blocks would give.
+// Alerts below half of the expected count, clears at 80%, so one slow hour does not flap.
+const SHARE_WINDOW = 6 * 3600_000;
+async function checkShare(node, size) {
+  if (!size) return;
+  let h;
+  try {
+    h = await finalizedHeight(node.local);
+  } catch {
+    return;
+  }
+  const now = Date.now();
+  state.valSamples = (state.valSamples || []).filter((x) => now - x.t <= SHARE_WINDOW);
+  state.valSamples.push({ t: now, h });
+  const first = state.valSamples[0];
+  if (now - first.t < SHARE_WINDOW - 600_000) return;
+  const got = blocksSince(node, new Date(first.t).toISOString());
+  const expected = Math.round((h - first.h) / size);
+  if (got == null || expected < 20) return;
+  state.valShare = { got, expected, hours: Math.round((now - first.t) / 3600_000) };
+  const low = state.valLow ? got < expected * 0.8 : got < expected * 0.5;
+  if (low && !state.valLow) await send(`<b>${T.lowShare(node.name)}</b>\n${T.share(got, expected, state.valShare.hours)}`);
+  else if (!low && state.valLow) await send(`<b>${T.shareOk(node.name)}</b>\n${T.share(got, expected, state.valShare.hours)}`);
+  state.valLow = low;
 }
 
 // Per node a common finalized height checked against the reference, uptime, validator state and disk.
@@ -375,6 +416,37 @@ async function checkIssue(key) {
   save();
 }
 
+// New releases and assets in RELEASES ("owner/repo" or "owner/repo:prefix1|prefix2"), new version tags of IMAGES on ghcr.io.
+// The first run only remembers what exists.
+async function checkReleases() {
+  state.seen ??= {};
+  for (const spec of RELEASES) {
+    const [repo, pre] = spec.split(":");
+    const prefixes = pre ? pre.split("|") : [""];
+    const keys = [];
+    const fresh = [];
+    for (const r of gh(`repos/${repo}/releases?per_page=100`)) {
+      if (r.draft || !prefixes.some((p) => r.tag_name.startsWith(p))) continue;
+      for (const k of [r.tag_name, ...r.assets.filter((a) => !a.name.endsWith(".sha256")).map((a) => `${r.tag_name}: ${a.name}`)]) {
+        keys.push(k);
+        if (state.seen[spec] && !state.seen[spec].includes(k)) fresh.push([k, r.html_url]);
+      }
+    }
+    if (fresh.length) await send(`<b>${T.release}</b> ${repo}\n${fresh.map(([k, u]) => `${esc(k)}\n${u}`).join("\n")}`);
+    state.seen[spec] = keys;
+  }
+  for (const img of IMAGES) {
+    const { token } = await (await fetch(`https://ghcr.io/token?scope=repository:${img}:pull`)).json();
+    const res = await fetch(`https://ghcr.io/v2/${img}/tags/list?n=1000`, { headers: { Authorization: `Bearer ${token}` } });
+    if (!res.ok) throw new Error(`ghcr ${img}: ${res.status}`);
+    const tags = ((await res.json()).tags || []).filter((t) => /^v\d/.test(t));
+    const old = state.seen[img];
+    if (old) for (const t of tags.filter((t) => !old.includes(t))) await send(`<b>${T.image(`ghcr.io/${img}:${t}`)}</b>`);
+    state.seen[img] = tags;
+  }
+  save();
+}
+
 async function checkIssues() {
   for (const key of ISSUES) await checkIssue(key);
 }
@@ -426,6 +498,7 @@ every(60_000, checkNodes);
 every(60_000, checkJoin);
 every(300_000, checkValidator);
 every(300_000, checkIssues);
+every(900_000, checkReleases);
 every(600_000, checkDisk);
 every(600_000, checkDigest);
 poll();
