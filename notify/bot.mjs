@@ -55,15 +55,13 @@ const TEXT = {
       `Finalized: #${s.local ?? "?"} (network #${s.public ?? "?"}, lag ${s.lag ?? "?"})`,
     problem: (n) => `[DOWN] FLOP ${n}: problem`,
     recovered: (n) => `[OK] FLOP ${n}: recovered`,
-    labels: (n, who) => `${n}: ${who ? `${who} changed the labels` : "labels changed"}`,
-    added: "Added",
-    removed: "Removed",
+    labels: (n) => `${n}: label change`,
     stateNames: { open: "reopened", closed: "closed" },
-    labelInfo: {},
-    labelWarn: {
-      "status:needs-info": "Maintainers are waiting for an answer from the author; the issue goes stale after 14 days without one.",
-      stale: "Marked stale: it closes in 7 days unless someone comments.",
-    },
+    labelSorted: (who, cats) => `Nothing changed in substance: ${who ? `${who} only` : "only"} sorted the issue into categories (${cats}). No action needed.`,
+    labelBy: (who) => (who ? `Label change by ${who}.` : ""),
+    labelCat: {},
+    labelEvent: {},
+    labelYours: { "status:needs-info": "This is our issue: we need to answer, otherwise it goes stale in 14 days." },
     mine: "mine",
     state: (n, st) => `${n}: issue ${TEXT.ru.stateNames[st] || st}`,
     linked: "Connected. Commands: /status",
@@ -106,45 +104,33 @@ const TEXT = {
       `Финализировано: #${s.local ?? "?"} (сеть #${s.public ?? "?"}, отставание ${s.lag ?? "?"})`,
     problem: (n) => `[СБОЙ] FLOP ${n}: проблема`,
     recovered: (n) => `[OK] FLOP ${n}: снова в порядке`,
-    labels: (n, who) => `${n}: метки изменены${who ? ` (${who})` : ""}`,
-    added: "Добавлено",
-    removed: "Убрано",
+    labels: (n) => `${n}: изменение меток`,
     stateNames: { open: "снова открыта", closed: "закрыта" },
-    // Meanings follow the label descriptions in flop-labs/network.
-    labelInfo: {
-      "area:node": "про ноду (майнер, валидатор, полная нода)",
-      "area:economics": "про экономику: награды, слэшинг, комиссии",
-      "area:verification": "про проверку вычислений (PoUI, TOPLOC)",
-      "area:docs": "про документацию",
-      "area:gateway": "про шлюз и API, не протокол",
-      "area:yellowpaper": "относится к спецификации",
-      "type:bug": "баг: работает не так, как обещано",
-      "type:feature": "запрос новой возможности",
-      "type:critique": "критика механизма",
-      "type:question": "вопрос, нужен ответ, а не правка",
-      "type:application": "заявка оператора, не баг",
-      "status:triage": "мейнтейнер ещё не разбирал",
-      "status:accepted": "подтверждено, возьмут в работу",
-      "status:needs-info": "ждут ответа от автора",
-      "status:moved-to-core": "перенесено в репозиторий кода",
-      "status:wontfix": "делать не будут",
-      "status:intake": "заявка ждёт рассмотрения командой",
-      "net:devnet": "замечено в девнете",
-      "net:testnet": "замечено в тестнете",
-      "net:mainnet": "замечено в мейннете",
-      "intake:operator": "заявка команды валидатора или RPC",
-      "intake:sync-qualified": "проверены личность, синхронизация и перезапуск",
-      "intake:validator-active": "подтверждена активация валидатора",
-      "intake:rpc-active": "RPC включён в публичный пул",
-      "intake:model-upload": "запрос спонсорства на загрузку модели",
-      "role:validator": "заявка на роль валидатора (статус не меняет)",
-      "role:rpc": "заявка на роль RPC-ноды",
-      stale: "давно без движения",
+    labelSorted: (who, cats) => `По сути ничего не изменилось: ${who ? `мейнтейнер ${who} только` : "только"} отнёс issue к категориям (${cats}). Делать ничего не нужно.`,
+    labelBy: (who) => (who ? `Метку поменял мейнтейнер ${who}.` : ""),
+    // Category labels only sort issues; meanings follow the label descriptions in flop-labs/network.
+    labelCat: {
+      "area:node": "нода", "area:economics": "экономика", "area:verification": "проверка вычислений", "area:docs": "документация",
+      "area:gateway": "шлюз и API", "area:yellowpaper": "спецификация",
+      "type:bug": "баг", "type:feature": "новая возможность", "type:critique": "критика механизма", "type:question": "вопрос",
+      "type:application": "заявка оператора", "net:devnet": "девнет", "net:testnet": "тестнет", "net:mainnet": "мейннет",
+      "intake:operator": "заявка команды", "role:validator": "заявка на валидатора", "role:rpc": "заявка на RPC",
+      "intake:model-upload": "загрузка модели",
     },
-    labelWarn: {
-      "status:needs-info": "Ждут ответа от автора. Без ответа через 14 дней issue станет устаревшей.",
-      stale: "Помечено устаревшим: закроется через 7 дней, если никто не напишет.",
+    // Labels that change where the issue stands: [when added, when removed].
+    labelEvent: {
+      "status:triage": ["Поставлено в очередь на разбор, мейнтейнеры ещё не смотрели.", "Мейнтейнеры начали разбор."],
+      "status:accepted": ["Мейнтейнеры подтвердили проблему и возьмут её в работу.", "Снята отметка «подтверждено, в работе»."],
+      "status:needs-info": ["Мейнтейнеры ждут ответа от автора. Без ответа через 14 дней issue устареет.", "Ответа от автора больше не ждут."],
+      "status:moved-to-core": ["Перенесено в репозиторий с кодом: будут чинить там.", ""],
+      "status:wontfix": ["Мейнтейнеры решили этим не заниматься.", "Решение «не делать» отменено."],
+      "status:intake": ["Заявка в очереди на рассмотрение командой FLOP.", "Заявка вышла из очереди на рассмотрение."],
+      "intake:sync-qualified": ["FLOP проверил ноду: личность, синхронизацию и перезапуск.", "Снята отметка о проверке ноды."],
+      "intake:validator-active": ["FLOP подтвердил, что валидатор активирован.", "Снята отметка об активации валидатора."],
+      "intake:rpc-active": ["RPC-нода включена в публичный пул.", "RPC-нода убрана из публичного пула."],
+      stale: ["Помечено устаревшим: закроется через 7 дней, если никто не напишет.", "Отметка «устарело» снята, закрытие отменено."],
     },
+    labelYours: { "status:needs-info": "Это наша issue: нужно ответить, иначе через 14 дней она устареет." },
     mine: "наша",
     state: (n, st) => `${n}: issue ${st}`,
     linked: "Подключено. Команды: /status",
@@ -583,7 +569,9 @@ let ME;
 const me = () => (ME ??= gh("user").login);
 
 // Says in plain words which labels were added or removed, what they mean and who changed them.
-function labelMessage(repo, num, tag, issue, before, after) {
+// Says in plain words what a label change means. Category labels only sort issues, so for them the message says
+// that nothing changed; status labels get a sentence about where the issue now stands.
+function labelMessage(repo, num, tag, issue, before, after, mine) {
   const split = (x) => (x ? x.split(", ") : []);
   const was = split(before), now = split(after);
   const added = now.filter((l) => !was.includes(l)), removed = was.filter((l) => !now.includes(l));
@@ -592,11 +580,17 @@ function labelMessage(repo, num, tag, issue, before, after) {
     const ev = gh(`repos/${repo}/issues/${num}/events?per_page=100`).filter((e) => e.event === "labeled" || e.event === "unlabeled");
     who = ev.at(-1)?.actor?.login ?? null;
   } catch {}
-  const line = (l) => `  ${esc(l)}${T.labelInfo?.[l] ? ` - ${T.labelInfo[l]}` : ""}`;
-  const parts = [`<b>${esc(T.labels(tag, who))}</b>`, esc(issue.title)];
-  if (added.length) parts.push(`${T.added}:\n${added.map(line).join("\n")}`);
-  if (removed.length) parts.push(`${T.removed}:\n${removed.map(line).join("\n")}`);
-  for (const l of added) if (T.labelWarn?.[l]) parts.push(`<b>${T.labelWarn[l]}</b>`);
+  const events = [...added.map((l) => [l, 0]), ...removed.map((l) => [l, 1])].filter(([l, i]) => T.labelEvent[l]?.[i]);
+  const other = [...added, ...removed].filter((l) => !T.labelEvent[l]);
+  const parts = [`<b>${esc(T.labels(tag))}</b>`, esc(issue.title)];
+  if (!events.length) {
+    parts.push(T.labelSorted(who, other.map((l) => T.labelCat[l] || l).join(", ")));
+  } else {
+    for (const [l, i] of events) parts.push(`<b>${T.labelEvent[l][i]}</b>`);
+    for (const [l, i] of events) if (mine && i === 0 && T.labelYours[l]) parts.push(`<b>${T.labelYours[l]}</b>`);
+    const by = T.labelBy(who);
+    if (by) parts.push(by);
+  }
   parts.push(issue.html_url);
   return parts.join("\n");
 }
@@ -609,7 +603,7 @@ async function checkIssue(key) {
   const issue = gh(`repos/${repo}/issues/${num}`);
   const tag = `#${num} (${issue.user.login === me() ? T.mine : issue.user.login})`;
   const labels = issue.labels.map((l) => l.name).sort().join(", ");
-  if (st.labels != null && labels !== st.labels) await send(labelMessage(repo, num, tag, issue, st.labels, labels));
+  if (st.labels != null && labels !== st.labels) await send(labelMessage(repo, num, tag, issue, st.labels, labels, issue.user.login === me()));
   if (st.issueState != null && issue.state !== st.issueState) await send(`<b>${T.state(tag, issue.state)}</b>\n${issue.html_url}`);
   st.labels = labels;
   st.issueState = issue.state;
