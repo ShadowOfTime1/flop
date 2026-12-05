@@ -30,7 +30,7 @@ const WATCHDOG = (env.WATCHDOG || "").split(",").map((x) => x.trim()).filter(Boo
 const WATCHDOG_DRY = env.WATCHDOG_DRY === "1";
 // VALIDATOR: "node name|SS58 address" of a validator run by one of NODES
 const [VAL_NODE, VAL_ADDR] = (env.VALIDATOR || "").split("|").map((x) => x.trim());
-// FRIENDS=name|ss58;name|ss58: validators whose signatures we watch in our own finality proofs.
+// FRIENDS=name|ss58;name|ss58
 const FRIENDS = (env.FRIENDS || "").split(";").map((e) => e.trim()).filter(Boolean)
   .map((e) => { const [name, addr] = e.split("|").map((x) => x.trim()); return { name, addr }; });
 const RELEASES = (env.RELEASES || "").split(",").map((x) => x.trim()).filter(Boolean);
@@ -58,8 +58,8 @@ const TEXT = {
       `Finalized: #${s.local ?? "?"} (network #${s.public ?? "?"}, lag ${s.lag ?? "?"})`,
     problem: (n) => `[DOWN] FLOP ${n}: problem`,
     recovered: (n) => `[OK] FLOP ${n}: recovered`,
-    friendLost: (f, l, p) => `Link to ${f} looks broken: its signature is in ${l}% of our node's finality proofs over the last hour, but in ${p}% on the public node. Signatures between our nodes travel the long way round. Check the direct connection: firewall, connection limits, hosts in the same subnet.`,
-    friendOk: (f, l, p) => `Link to ${f} is fine again: ${l}% in our proofs, ${p}% on the public node.`,
+    friendLost: (f, l, p) => `${f}: signature in ${l}% of our proofs over the last hour, ${p}% on the reference.`,
+    friendOk: (f, l, p) => `${f}: back to normal, ${l}% in our proofs, ${p}% on the reference.`,
     friendsDigest: "Friends' signatures over 24 h, in our proofs / on the public node:",
     labels: (n) => `${n}: label change`,
     stateNames: { open: "reopened", closed: "closed" },
@@ -110,8 +110,8 @@ const TEXT = {
       `Финализировано: #${s.local ?? "?"} (сеть #${s.public ?? "?"}, отставание ${s.lag ?? "?"})`,
     problem: (n) => `[СБОЙ] FLOP ${n}: проблема`,
     recovered: (n) => `[OK] FLOP ${n}: снова в порядке`,
-    friendLost: (f, l, p) => `Похоже, порвалась связь с нодой ${f}: за последний час её подпись есть в ${l}% доказательств финальности на нашей ноде, а на публичной ноде в ${p}%. Значит, подписи между нашими нодами идут в обход. Проверьте прямое соединение: фаервол, лимиты соединений, соседей по подсети.`,
-    friendOk: (f, l, p) => `Связь с нодой ${f} снова в порядке: у нас ${l}%, на публичной ноде ${p}%.`,
+    friendLost: (f, l, p) => `${f}: подпись редко доходит до нашей ноды. За час у нас ${l}%, на публичной ноде ${p}%. Проверьте соединение между нодами.`,
+    friendOk: (f, l, p) => `${f}: снова в норме, у нас ${l}%, на публичной ноде ${p}%.`,
     friendsDigest: "Подписи друзей за 24 ч, у нас / на публичной ноде:",
     labels: (n) => `${n}: изменение меток`,
     stateNames: { open: "снова открыта", closed: "закрыта" },
@@ -508,11 +508,9 @@ async function checkShare(node, size) {
   state.valLow = low;
 }
 
-// Friends' signatures in AlephBFT finality proofs (justification engine "FRNK"). A proof carries one optional
-// signature per seat; seat i belongs to the i-th account of Aleph.CurrentCommittee that is also in
-// Session.Validators, both read at the block itself (Session.CurrentIndex is offset from the Aleph session, so the
-// committee is never cached by it). A friend whose signature is much rarer in our proofs than in the public node's
-// has no working direct link to us: its signature reaches us only through others, after the proof is complete.
+// Signatures of listed validators in AlephBFT finality proofs (justification engine "FRNK"), on our node and on
+// the reference. Seat i is the i-th account of Aleph.CurrentCommittee that is also in Session.Validators, both read
+// at the block itself.
 const KEY_ALEPH_COMMITTEE = "0xd39f9508314957b74c787c4abb8c95bb7dda77721f697ffb0ae772ce3c0cdd74";
 const FRIEND_STEP = 5; // every 5th finalized block
 const FRIEND_HOUR = 3600_000;
@@ -582,7 +580,6 @@ async function checkFriends() {
     const ln = sum(hour, "ln"), pn = sum(hour, "pn");
     if (ln < 100 || pn < 100) continue; // about an hour of samples
     const l = Math.round((100 * sum(hour, "l")) / ln), p = Math.round((100 * sum(hour, "p")) / pn);
-    // Only a friend that signs well publicly can show a broken link; a friend that is down is not a link problem.
     const lost = p >= 50 && (fs.lost ? l < p - 10 : l < p - 20);
     if (lost && !fs.lost) await send(`<b>${esc(f.name)}</b>\n${T.friendLost(esc(f.name), l, p)}`);
     else if (!lost && fs.lost) await send(`<b>${esc(f.name)}</b>\n${T.friendOk(esc(f.name), l, p)}`);
