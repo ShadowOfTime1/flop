@@ -75,6 +75,7 @@ const TEXT = {
     lowShare: (n) => `[DOWN] FLOP ${n}: validator prepares far fewer blocks than its share`,
     shareOk: (n) => `[OK] FLOP ${n}: validator block share is normal again`,
     release: "New FLOP release",
+    rank: (r) => `block production rank in 24 h: ${r.place} of ${r.total} (${r.blocks} blocks, ${r.ratioPct}% of the fair share, median ${r.medianPct}%${r.silent ? `, ${r.silent} validators with 0 blocks` : ""})`,
     canon: (ok, all, h) => `of ${all} own blocks in ${h} h, ${ok} made it into the finalized chain (lost ${all ? ((100 * (all - ok)) / all).toFixed(1) : 0}%)`,
     lostHigh: (n) => `[DOWN] FLOP ${n}: many own blocks are lost (not in the finalized chain)`,
     lostOk: (n) => `[OK] FLOP ${n}: own block loss is normal again`,
@@ -117,6 +118,7 @@ const TEXT = {
     lowShare: (n) => `[СБОЙ] FLOP ${n}: валидатор готовит заметно меньше блоков, чем положено по доле`,
     shareOk: (n) => `[OK] FLOP ${n}: доля блоков валидатора снова в норме`,
     release: "Новый релиз FLOP",
+    rank: (r) => `место по блокам за 24 ч: ${r.place} из ${r.total} (${r.blocks} блоков, ${r.ratioPct}% от честной доли, медиана ${r.medianPct}%${r.silent ? `, без блоков ${r.silent} валидаторов` : ""})`,
     canon: (ok, all, h) => `из ${all} своих блоков за ${h} ч в финализированную цепь попало ${ok} (потеряно ${all ? ((100 * (all - ok)) / all).toFixed(1) : 0}%)`,
     lostHigh: (n) => `[СБОЙ] FLOP ${n}: много своих блоков теряется (не попали в финализированную цепь)`,
     lostOk: (n) => `[OK] FLOP ${n}: потери своих блоков снова в норме`,
@@ -297,6 +299,8 @@ async function validatorLine(node) {
   const out = sh ? [line, T.share(sh.got, sh.expected, sh.hours)] : [line];
   const day = (state.valCanon || []).filter((x) => Date.now() - x.t < 24 * 3600_000);
   if (day.length) out.push(T.canon(day.filter((x) => x.ok).length, day.length, 24));
+  const r = await rankValidators(node).catch((e) => (console.error("rank:", e.message), null));
+  if (r) out.push(T.rank(r));
   return out.join("\n");
 }
 
@@ -322,6 +326,67 @@ async function checkValidator() {
     await checkCanonical(node);
   } else state.valSamples = [];
   save();
+}
+
+async function rpcBatch(url, calls) {
+  const out = [];
+  for (let i = 0; i < calls.length; i += 500) {
+    const body = calls.slice(i, i + 500).map(([method, params], id) => ({ id, jsonrpc: "2.0", method, params }));
+    const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(60_000) });
+    const res = await r.json();
+    if (!Array.isArray(res)) throw new Error(res.error?.message || "batch failed");
+    res.sort((a, b) => a.id - b.id);
+    out.push(...res.map((x) => x.result));
+  }
+  return out;
+}
+
+// Canonical blocks of each active validator over the last `hours`, against its fair share: per BABE epoch, the
+// epoch's blocks divided by the set size. The author is the BABE pre-digest authority index, which follows the
+// order of Session.Validators. The epoch length is checked against Babe.EpochIndex before anything is counted.
+const BABE_EPOCH = 3600;
+const KEY_BABE_GENESIS_SLOT = "0x1cb6f36e027abb2091cfb5110ab5087f678711d15ebbceba5cd0cea158e6675a";
+const KEY_BABE_EPOCH_INDEX = "0x1cb6f36e027abb2091cfb5110ab5087f38316cbf8fa0da822a20ac1c55bf1be3";
+async function rankValidators(node, hours = 24) {
+  const fin = await finalizedHeight(node.local);
+  const nums = Array.from({ length: hours * 3600 }, (_, i) => fin - hours * 3600 + 1 + i);
+  const hashes = await rpcBatch(node.local, nums.map((n) => ["chain_getBlockHash", [n]]));
+  const headers = await rpcBatch(node.local, hashes.map((h) => ["chain_getHeader", [h]]));
+  const le = (hex) => BigInt("0x" + (hex.slice(2).match(/../g) || []).reverse().join(""));
+  const genesis = Number(le(await rpc(node.local, "state_getStorage", [KEY_BABE_GENESIS_SLOT])));
+  const blocks = headers.map((h, i) => {
+    const log = h.digest.logs.find((l) => l.startsWith("0x0642414245"));
+    const b = Buffer.from(log.slice(2), "hex");
+    const c = b[5] & 3;
+    const o = 5 + (c === 0 ? 1 : c === 1 ? 2 : 4);
+    const slot = Number(b.readBigUInt64LE(o + 5));
+    return { hash: hashes[i], idx: b.readUInt32LE(o + 1), epoch: Math.floor((slot - genesis) / BABE_EPOCH) };
+  });
+  const last = blocks.at(-1);
+  if (Number(le(await rpc(node.local, "state_getStorage", [KEY_BABE_EPOCH_INDEX, last.hash]))) !== last.epoch) throw new Error("epoch length mismatch");
+  const sets = {};
+  for (const b of blocks) {
+    if (sets[b.epoch]) continue;
+    const hex = (await rpc(node.local, "state_getStorage", [SESSION_VALIDATORS, b.hash])).slice(2);
+    const c = parseInt(hex.slice(0, 2), 16) & 3;
+    sets[b.epoch] = hex.slice(c === 0 ? 2 : 4).match(/.{64}/g);
+  }
+  const got = {}, exp = {}, perEpoch = {};
+  for (const b of blocks) {
+    const who = sets[b.epoch][b.idx];
+    got[who] = (got[who] || 0) + 1;
+    perEpoch[b.epoch] = (perEpoch[b.epoch] || 0) + 1;
+  }
+  for (const [ep, n] of Object.entries(perEpoch)) for (const v of sets[ep]) exp[v] = (exp[v] || 0) + n / sets[ep].length;
+  const rows = Object.keys(exp).map((v) => ({ v, blocks: got[v] || 0, ratio: (got[v] || 0) / exp[v] })).sort((a, b) => b.ratio - a.ratio);
+  const me = ss58Key(VAL_ADDR);
+  const place = rows.findIndex((r) => r.v === me) + 1;
+  if (!place) return null;
+  const pct = (x) => Math.round(x * 100);
+  return {
+    place, total: rows.length, blocks: rows[place - 1].blocks, ratioPct: pct(rows[place - 1].ratio),
+    medianPct: pct(rows[Math.floor(rows.length / 2)].ratio), silent: rows.filter((r) => r.blocks === 0).length,
+  };
 }
 
 // Own blocks ("Pre-sealed ... Hash now 0x...") checked against the canonical hash at their height once finalized.

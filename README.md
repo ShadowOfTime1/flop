@@ -52,3 +52,13 @@ Node.js 24+, no dependencies. Issue watching uses an authenticated `gh` CLI.
 
 - Testnet is early and unscored. Expect resets.
 - Nothing here touches keys. Never commit seeds, keystores, `account.json`, `.env` or node keys.
+
+## tools/validator-rank.mjs
+
+Block production of every active validator over the last N hours, read from your own node's RPC: canonical blocks each validator authored and the share of its fair expectation (per BABE epoch, the epoch's blocks divided by the active set size). Lost blocks and missed slots both lower the share. No dependencies, Node 18+.
+
+```
+node tools/validator-rank.mjs [hours=24] [rpc=http://127.0.0.1:9944] [ss58 to highlight]
+```
+
+It reads about 2 x 3600 x hours RPC results, so point it at your own node rather than a public endpoint.
