@@ -30,6 +30,9 @@ const WATCHDOG = (env.WATCHDOG || "").split(",").map((x) => x.trim()).filter(Boo
 const WATCHDOG_DRY = env.WATCHDOG_DRY === "1";
 // VALIDATOR: "node name|SS58 address" of a validator run by one of NODES
 const [VAL_NODE, VAL_ADDR] = (env.VALIDATOR || "").split("|").map((x) => x.trim());
+// FRIENDS=name|ss58;name|ss58: validators whose signatures we watch in our own finality proofs.
+const FRIENDS = (env.FRIENDS || "").split(";").map((e) => e.trim()).filter(Boolean)
+  .map((e) => { const [name, addr] = e.split("|").map((x) => x.trim()); return { name, addr }; });
 const RELEASES = (env.RELEASES || "").split(",").map((x) => x.trim()).filter(Boolean);
 const IMAGES = (env.IMAGES || "").split(",").map((x) => x.trim()).filter(Boolean);
 const MAX_LAG = Number(env.MAX_LAG || 30);
@@ -55,6 +58,9 @@ const TEXT = {
       `Finalized: #${s.local ?? "?"} (network #${s.public ?? "?"}, lag ${s.lag ?? "?"})`,
     problem: (n) => `[DOWN] FLOP ${n}: problem`,
     recovered: (n) => `[OK] FLOP ${n}: recovered`,
+    friendLost: (f, l, p) => `Link to ${f} looks broken: its signature is in ${l}% of our node's finality proofs over the last hour, but in ${p}% on the public node. Signatures between our nodes travel the long way round. Check the direct connection: firewall, connection limits, hosts in the same subnet.`,
+    friendOk: (f, l, p) => `Link to ${f} is fine again: ${l}% in our proofs, ${p}% on the public node.`,
+    friendsDigest: "Friends' signatures over 24 h, in our proofs / on the public node:",
     labels: (n) => `${n}: label change`,
     stateNames: { open: "reopened", closed: "closed" },
     labelSorted: (who, cats) => `Nothing changed in substance: ${who ? `${who} only` : "only"} sorted the issue into categories (${cats}). No action needed.`,
@@ -104,6 +110,9 @@ const TEXT = {
       `Финализировано: #${s.local ?? "?"} (сеть #${s.public ?? "?"}, отставание ${s.lag ?? "?"})`,
     problem: (n) => `[СБОЙ] FLOP ${n}: проблема`,
     recovered: (n) => `[OK] FLOP ${n}: снова в порядке`,
+    friendLost: (f, l, p) => `Похоже, порвалась связь с нодой ${f}: за последний час её подпись есть в ${l}% доказательств финальности на нашей ноде, а на публичной ноде в ${p}%. Значит, подписи между нашими нодами идут в обход. Проверьте прямое соединение: фаервол, лимиты соединений, соседей по подсети.`,
+    friendOk: (f, l, p) => `Связь с нодой ${f} снова в порядке: у нас ${l}%, на публичной ноде ${p}%.`,
+    friendsDigest: "Подписи друзей за 24 ч, у нас / на публичной ноде:",
     labels: (n) => `${n}: изменение меток`,
     stateNames: { open: "снова открыта", closed: "закрыта" },
     labelSorted: (who, cats) => `По сути ничего не изменилось: ${who ? `мейнтейнер ${who} только` : "только"} отнёс issue к категориям (${cats}). Делать ничего не нужно.`,
@@ -499,6 +508,99 @@ async function checkShare(node, size) {
   state.valLow = low;
 }
 
+// Friends' signatures in AlephBFT finality proofs (justification engine "FRNK"). A proof carries one optional
+// signature per seat; seat i belongs to the i-th account of Aleph.CurrentCommittee that is also in
+// Session.Validators, both read at the block itself (Session.CurrentIndex is offset from the Aleph session, so the
+// committee is never cached by it). A friend whose signature is much rarer in our proofs than in the public node's
+// has no working direct link to us: its signature reaches us only through others, after the proof is complete.
+const KEY_ALEPH_COMMITTEE = "0xd39f9508314957b74c787c4abb8c95bb7dda77721f697ffb0ae772ce3c0cdd74";
+const FRIEND_STEP = 5; // every 5th finalized block
+const FRIEND_HOUR = 3600_000;
+
+function accounts(hex) {
+  const b = Buffer.from((hex || "0x").slice(2), "hex");
+  const m = b[0] & 3, off = m === 0 ? 1 : m === 1 ? 2 : 4;
+  const out = [];
+  for (let o = off; o + 32 <= b.length; o += 32) out.push(b.subarray(o, o + 32).toString("hex"));
+  return out;
+}
+
+// Signature set of a FRNK justification: compact(n) then n x Option<[u8; 64]>. The header before it has varied in
+// length, so the set is found where it parses to exactly the end of the proof.
+function proofSeats(block) {
+  const j = block?.justifications?.find((x) => String.fromCharCode(...x[0]) === "FRNK");
+  if (!j) return null;
+  const b = Buffer.from(j[1]);
+  for (let o = 44; o < 200 && o < b.length; o++) {
+    const m = b[o] & 3;
+    if (m > 1) continue;
+    const n = m === 0 ? b[o] >> 2 : (b[o] | (b[o + 1] << 8)) >> 2;
+    if (n < 10 || n > 1000) continue;
+    const seats = [];
+    let p = o + (m === 0 ? 1 : 2);
+    for (let i = 0; i < n && p < b.length; i++) {
+      if (b[p] === 0) { seats.push(0); p += 1; } else if (b[p] === 1) { seats.push(1); p += 65; } else break;
+    }
+    if (p === b.length && seats.length === n) return seats;
+  }
+  return null;
+}
+
+async function checkFriends() {
+  const node = NODES.find((n) => n.name === VAL_NODE);
+  if (!FRIENDS.length || !node) return;
+  const top = await finalizedHeight(node.local);
+  const from = Math.max(state.friendsTop ?? top - 900, top - 1800) + 1;
+  const nums = [];
+  for (let n = from; n <= top; n += FRIEND_STEP) nums.push(n);
+  if (!nums.length) return;
+  const hashes = await rpcBatch(node.local, nums.map((n) => ["chain_getBlockHash", [n]]));
+  const [local, cc, sv, pub] = await Promise.all([
+    rpcBatch(node.local, hashes.map((h) => ["chain_getBlock", [h]])),
+    rpcBatch(node.local, hashes.map((h) => ["state_getStorage", [KEY_ALEPH_COMMITTEE, h]])),
+    rpcBatch(node.local, hashes.map((h) => ["state_getStorage", [SESSION_VALIDATORS, h]])),
+    rpcBatch(node.reference, hashes.map((h) => ["chain_getBlock", [h]])),
+  ]);
+  const now = Date.now();
+  state.friends ??= {};
+  for (const f of FRIENDS) {
+    const key = ss58Key(f.addr);
+    const run = { t: now, l: 0, ln: 0, p: 0, pn: 0 };
+    for (let i = 0; i < hashes.length; i++) {
+      const set = new Set(accounts(sv[i]));
+      const seat = accounts(cc[i]).filter((a) => set.has(a)).indexOf(key);
+      if (seat < 0) continue;
+      const a = proofSeats(local[i]), b = proofSeats(pub[i]);
+      if (a && seat < a.length) { run.l += a[seat]; run.ln++; }
+      if (b && seat < b.length) { run.p += b[seat]; run.pn++; }
+    }
+    const fs = (state.friends[f.name] ??= { runs: [] });
+    fs.runs = fs.runs.filter((r) => now - r.t < 24 * FRIEND_HOUR);
+    fs.runs.push(run);
+    const hour = fs.runs.filter((r) => now - r.t < FRIEND_HOUR);
+    const sum = (rs, k) => rs.reduce((x, r) => x + r[k], 0);
+    const ln = sum(hour, "ln"), pn = sum(hour, "pn");
+    if (ln < 100 || pn < 100) continue; // about an hour of samples
+    const l = Math.round((100 * sum(hour, "l")) / ln), p = Math.round((100 * sum(hour, "p")) / pn);
+    // Only a friend that signs well publicly can show a broken link; a friend that is down is not a link problem.
+    const lost = p >= 50 && (fs.lost ? l < p - 10 : l < p - 20);
+    if (lost && !fs.lost) await send(`<b>${esc(f.name)}</b>\n${T.friendLost(esc(f.name), l, p)}`);
+    else if (!lost && fs.lost) await send(`<b>${esc(f.name)}</b>\n${T.friendOk(esc(f.name), l, p)}`);
+    fs.lost = lost;
+  }
+  state.friendsTop = nums.at(-1);
+  save();
+}
+
+function friendsLine() {
+  const rows = FRIENDS.map((f) => {
+    const rs = state.friends?.[f.name]?.runs || [];
+    const pct = (k, n) => { const d = rs.reduce((x, r) => x + r[n], 0); return d ? Math.round((100 * rs.reduce((x, r) => x + r[k], 0)) / d) + "%" : "?"; };
+    return `${esc(f.name)}: ${pct("l", "ln")} / ${pct("p", "pn")}`;
+  });
+  return rows.length ? [T.friendsDigest, ...rows].join("\n") : "";
+}
+
 // Per node a common finalized height checked against the reference, uptime, validator state and disk.
 async function digest() {
   const out = [`<b>${T.digest}</b> (${new Date().toISOString().slice(0, 19)}Z)`];
@@ -506,6 +608,7 @@ async function digest() {
     const s = await nodeStatus(node);
     out.push("", T.status(s), uptime(node.container));
     if (VAL_ADDR && node.name === VAL_NODE) out.push(await validatorLine(node));
+    if (node.name === VAL_NODE && FRIENDS.length) out.push(friendsLine());
     if (s.local != null && s.public != null) {
       const h = Math.min(s.local, s.public) - 5;
       try {
@@ -749,6 +852,7 @@ every(60_000, checkJoin);
 every(300_000, checkValidator);
 every(300_000, checkIssues);
 every(900_000, checkReleases);
+every(900_000, checkFriends);
 every(600_000, checkDisk);
 every(600_000, checkDigest);
 poll();
