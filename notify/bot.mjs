@@ -509,8 +509,10 @@ async function checkShare(node, size) {
 }
 
 // Signatures of listed validators in AlephBFT finality proofs (justification engine "FRNK"), on our node and on
-// the reference. Seat i is the i-th account of Aleph.CurrentCommittee that is also in Session.Validators, both read
-// at the block itself.
+// the reference. An Aleph session is 900 blocks and its number opens the proof. Seat i is the i-th account of
+// Aleph.CurrentCommittee that is also in Session.Validators, both read at the session's first block: Session.Validators
+// changes halfway through, while seats keep the old order to the end of the session.
+const ALEPH_SESSION = 900;
 const KEY_ALEPH_COMMITTEE = "0xd39f9508314957b74c787c4abb8c95bb7dda77721f697ffb0ae772ce3c0cdd74";
 const FRIEND_STEP = 5; // every 5th finalized block
 const FRIEND_HOUR = 3600_000;
@@ -523,12 +525,13 @@ function accounts(hex) {
   return out;
 }
 
-// Signature set of a FRNK justification: compact(n) then n x Option<[u8; 64]>. The header before it has varied in
-// length, so the set is found where it parses to exactly the end of the proof.
+// Signature set of a FRNK justification: u64 session, then compact(n) and n x Option<[u8; 64]>. The bytes between
+// have varied in length, so the set is found where it parses to exactly the end of the proof.
 function proofSeats(block) {
   const j = block?.justifications?.find((x) => String.fromCharCode(...x[0]) === "FRNK");
   if (!j) return null;
   const b = Buffer.from(j[1]);
+  const session = Number(b.readBigUInt64LE(0));
   for (let o = 44; o < 200 && o < b.length; o++) {
     const m = b[o] & 3;
     if (m > 1) continue;
@@ -539,7 +542,7 @@ function proofSeats(block) {
     for (let i = 0; i < n && p < b.length; i++) {
       if (b[p] === 0) { seats.push(0); p += 1; } else if (b[p] === 1) { seats.push(1); p += 65; } else break;
     }
-    if (p === b.length && seats.length === n) return seats;
+    if (p === b.length && seats.length === n) return { session, seats };
   }
   return null;
 }
@@ -553,24 +556,35 @@ async function checkFriends() {
   for (let n = from; n <= top; n += FRIEND_STEP) nums.push(n);
   if (!nums.length) return;
   const hashes = await rpcBatch(node.local, nums.map((n) => ["chain_getBlockHash", [n]]));
-  const [local, cc, sv, pub] = await Promise.all([
+  const [local, pub] = await Promise.all([
     rpcBatch(node.local, hashes.map((h) => ["chain_getBlock", [h]])),
-    rpcBatch(node.local, hashes.map((h) => ["state_getStorage", [KEY_ALEPH_COMMITTEE, h]])),
-    rpcBatch(node.local, hashes.map((h) => ["state_getStorage", [SESSION_VALIDATORS, h]])),
     rpcBatch(node.reference, hashes.map((h) => ["chain_getBlock", [h]])),
   ]);
+  // Committee seats per Aleph session, read at its first block.
+  const sessions = [...new Set(nums.map((n) => Math.floor(n / ALEPH_SESSION)))];
+  const starts = await rpcBatch(node.local, sessions.map((x) => ["chain_getBlockHash", [x * ALEPH_SESSION]]));
+  const [cc, sv] = await Promise.all([
+    rpcBatch(node.local, starts.map((h) => ["state_getStorage", [KEY_ALEPH_COMMITTEE, h]])),
+    rpcBatch(node.local, starts.map((h) => ["state_getStorage", [SESSION_VALIDATORS, h]])),
+  ]);
+  const seatsOf = new Map(sessions.map((x, i) => {
+    const set = new Set(accounts(sv[i]));
+    return [x, accounts(cc[i]).filter((a) => set.has(a))];
+  }));
   const now = Date.now();
   state.friends ??= {};
   for (const f of FRIENDS) {
     const key = ss58Key(f.addr);
     const run = { t: now, l: 0, ln: 0, p: 0, pn: 0 };
     for (let i = 0; i < hashes.length; i++) {
-      const set = new Set(accounts(sv[i]));
-      const seat = accounts(cc[i]).filter((a) => set.has(a)).indexOf(key);
+      const order = seatsOf.get(Math.floor(nums[i] / ALEPH_SESSION));
+      const seat = order.indexOf(key);
       if (seat < 0) continue;
+      // A proof counts only when its session and seat count match the committee it is read against.
+      const ok = (x) => x && x.session === Math.floor(nums[i] / ALEPH_SESSION) && x.seats.length === order.length;
       const a = proofSeats(local[i]), b = proofSeats(pub[i]);
-      if (a && seat < a.length) { run.l += a[seat]; run.ln++; }
-      if (b && seat < b.length) { run.p += b[seat]; run.pn++; }
+      if (ok(a)) { run.l += a.seats[seat]; run.ln++; }
+      if (ok(b)) { run.p += b.seats[seat]; run.pn++; }
     }
     const fs = (state.friends[f.name] ??= { runs: [] });
     fs.runs = fs.runs.filter((r) => now - r.t < 24 * FRIEND_HOUR);
