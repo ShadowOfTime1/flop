@@ -60,7 +60,6 @@ const TEXT = {
     recovered: (n) => `[OK] FLOP ${n}: recovered`,
     friendLost: (f, l, p) => `${f}: signature in ${l}% of our proofs over the last hour, ${p}% on the reference.`,
     friendOk: (f, l, p) => `${f}: back to normal, ${l}% in our proofs, ${p}% on the reference.`,
-    friendsDigest: "Friends' signatures over 24 h, in our proofs / on the public node:",
     labels: (n) => `${n}: label change`,
     stateNames: { open: "reopened", closed: "closed" },
     labelSorted: (who, cats) => `Nothing changed in substance: ${who ? `${who} only` : "only"} sorted the issue into categories (${cats}). No action needed.`,
@@ -77,8 +76,6 @@ const TEXT = {
     diskLow: "[DISK] free space is low",
     diskOk: "[OK] disk space is fine again",
     digest: "Daily digest",
-    validator: (n, active, blocks) =>
-      `${n}: validator ${active == null ? "?" : active ? "in the active set" : "NOT in the active set"}, blocks prepared in 24 h: ${blocks ?? "?"}`,
     valOut: (n) => `[DOWN] FLOP ${n}: validator dropped out of the active set`,
     valIn: (n) => `[OK] FLOP ${n}: validator is in the active set`,
     noBlocks: (n, min) => `[DOWN] FLOP ${n}: validator prepared no blocks in ${min} min`,
@@ -87,7 +84,6 @@ const TEXT = {
     lowShare: (n) => `[DOWN] FLOP ${n}: validator prepares far fewer blocks than its share`,
     shareOk: (n) => `[OK] FLOP ${n}: validator block share is normal again`,
     release: "New FLOP release",
-    rank: (r) => `block production rank in 24 h: ${r.place} of ${r.total} (${r.blocks} blocks, ${r.ratioPct}% of the fair share, median ${r.medianPct}%${r.silent ? `, ${r.silent} validators with 0 blocks` : ""})`,
     canon: (ok, all, h) => `of ${all} own blocks in ${h} h, ${ok} made it into the finalized chain (lost ${all ? ((100 * (all - ok)) / all).toFixed(1) : 0}%)`,
     lostHigh: (n) => `[DOWN] FLOP ${n}: many own blocks are lost (not in the finalized chain)`,
     lostOk: (n) => `[OK] FLOP ${n}: own block loss is normal again`,
@@ -97,7 +93,29 @@ const TEXT = {
     wdEvidence: (dir) => `logs and thread stacks saved to ${dir}`,
     image: (img) => `New image tag ${img}`,
     join: (j) => `Join: ${j.phase}${j.failedStep ? `, step ${j.failedStep}` : ""}${j.errorClass ? `, ${j.errorClass}` : ""}`,
-    uptime: (c, since, restarts) => `${c}: up since ${since}, restarts ${restarts}`,
+    dTitle: "Daily digest",
+    dWhen: (d) => `${d.toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" })}, ${d.toISOString().slice(11, 16)} UTC`,
+    dAllOk: "All good, nothing to do.",
+    dAttention: "Needs attention:",
+    dValidator: (n) => `Validator (${n})`,
+    dActive: (a, r) => (a == null ? "Active set could not be read." : !a ? "NOT in the active set." : r ? `In the active set, rank <b>${r.place} of ${r.total}</b> by blocks.` : "In the active set."),
+    dBlocks: (r) => `<b>${r.blocks}</b> of its blocks in the chain over 24 h: ${r.ratioPct}% of the fair share, the middle of the ranking has ${r.medianPct}%.`,
+    dLost: (lost, all) => `Lost ${((100 * lost) / all).toFixed(1)}% of own blocks (${lost} of ${all}): other blocks took their place.`,
+    dShare: (got, exp, h) => `Last ${h} h: ${got} blocks, about ${exp} expected.`,
+    dFriends: "Friends' signatures in finality over 24 h",
+    dFriend: (f, l, p) => `${f}: ${l} here, ${p} on the public node`,
+    dNodes: "Nodes",
+    dNode: (n, s, up) => `<b>${n}</b>: ${s}. ${up}`,
+    dSynced: (peers, lag) => `in sync, ${peers} peers, ${lag} blocks behind`,
+    dSyncing: (peers, lag) => `catching up, ${peers} peers, ${lag} blocks behind`,
+    dUp: (ms, r) => { const d = Math.floor(ms / 864e5), h = Math.floor(ms / 36e5); return `Up ${d ? d + (d === 1 ? " day" : " days") : h + " h"}, ${r ? "restarts: " + r : "no restarts"}.`; },
+    dDisk: (free, total) => `Disk: ${free} of ${total} GB free.`,
+    dTech: "For cross-checks",
+    dHash: (n, h, ok) => `${n}: block #${h} ${ok ? "matches" : "DOES NOT match"} the public node`,
+    dIssue: {
+      inactive: "validator is not in the active set", silent: "validator has not prepared blocks for a while", low: "validator prepares far fewer blocks than its share",
+      lost: "many own blocks are lost", hash: (n) => `${n}: finalized block differs from the public node`, friend: (f) => `${f}: signature rarely reaches our node`, disk: "low disk space",
+    },
   },
   ru: {
     container: (c, s) => `контейнер ${c}: ${s}`,
@@ -112,7 +130,6 @@ const TEXT = {
     recovered: (n) => `[OK] FLOP ${n}: снова в порядке`,
     friendLost: (f, l, p) => `${f}: подпись редко доходит до нашей ноды. За час у нас ${l}%, на публичной ноде ${p}%. Проверьте соединение между нодами.`,
     friendOk: (f, l, p) => `${f}: снова в норме, у нас ${l}%, на публичной ноде ${p}%.`,
-    friendsDigest: "Подписи друзей за 24 ч, у нас / на публичной ноде:",
     labels: (n) => `${n}: изменение меток`,
     stateNames: { open: "снова открыта", closed: "закрыта" },
     labelSorted: (who, cats) => `По сути ничего не изменилось: ${who ? `мейнтейнер ${who} только` : "только"} отнёс issue к категориям (${cats}). Делать ничего не нужно.`,
@@ -149,8 +166,6 @@ const TEXT = {
     diskLow: "[ДИСК] мало свободного места",
     diskOk: "[OK] места на диске снова достаточно",
     digest: "Ежедневная сводка",
-    validator: (n, active, blocks) =>
-      `${n}: валидатор ${active == null ? "?" : active ? "в активном наборе" : "НЕ в активном наборе"}, подготовлено блоков за 24 ч: ${blocks ?? "?"}`,
     valOut: (n) => `[СБОЙ] FLOP ${n}: валидатор выпал из активного набора`,
     valIn: (n) => `[OK] FLOP ${n}: валидатор в активном наборе`,
     noBlocks: (n, min) => `[СБОЙ] FLOP ${n}: валидатор не подготовил ни одного блока за ${min} мин`,
@@ -159,7 +174,6 @@ const TEXT = {
     lowShare: (n) => `[СБОЙ] FLOP ${n}: валидатор готовит заметно меньше блоков, чем положено по доле`,
     shareOk: (n) => `[OK] FLOP ${n}: доля блоков валидатора снова в норме`,
     release: "Новый релиз FLOP",
-    rank: (r) => `место по блокам за 24 ч: ${r.place} из ${r.total} (${r.blocks} блоков, ${r.ratioPct}% от честной доли, медиана ${r.medianPct}%${r.silent ? `, без блоков ${r.silent} валидаторов` : ""})`,
     canon: (ok, all, h) => `из ${all} своих блоков за ${h} ч в финализированную цепь попало ${ok} (потеряно ${all ? ((100 * (all - ok)) / all).toFixed(1) : 0}%)`,
     lostHigh: (n) => `[СБОЙ] FLOP ${n}: много своих блоков теряется (не попали в финализированную цепь)`,
     lostOk: (n) => `[OK] FLOP ${n}: потери своих блоков снова в норме`,
@@ -169,7 +183,33 @@ const TEXT = {
     wdEvidence: (dir) => `логи и стеки потоков сохранены в ${dir}`,
     image: (img) => `Новый тег образа ${img}`,
     join: (j) => `Join: ${j.phase}${j.failedStep ? `, шаг ${j.failedStep}` : ""}${j.errorClass ? `, ${j.errorClass}` : ""}`,
-    uptime: (c, since, restarts) => `${c}: работает с ${since}, рестартов ${restarts}`,
+    dTitle: "Сводка за сутки",
+    dWhen: (d) => `${d.getUTCDate()} ${["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"][d.getUTCMonth()]}, ${d.toISOString().slice(11, 16)} UTC`,
+    dAllOk: "Всё в порядке, ничего делать не нужно.",
+    dAttention: "Требует внимания:",
+    dValidator: (n) => `Валидатор (${n})`,
+    dActive: (a, r) => (a == null ? "Не удалось прочитать активный набор." : !a ? "НЕ в активном наборе." : r ? `В активном наборе, место <b>${r.place} из ${r.total}</b> по блокам.` : "В активном наборе."),
+    dBlocks: (r) => `За сутки в цепи <b>${r.blocks}</b> его блоков: ${r.ratioPct}% от положенной доли, у середины рейтинга ${r.medianPct}%.`,
+    dLost: (lost, all) => `Потеряно ${((100 * lost) / all).toFixed(1)}% своих блоков (${lost} из ${all}): их место заняли чужие.`,
+    dShare: (got, exp, h) => `За последние ${h} ч: ${got} блоков при ожидаемых ${exp}.`,
+    dFriends: "Подписи друзей в финализации за сутки",
+    dFriend: (f, l, p) => `${f}: у нас ${l}, на публичной ноде ${p}`,
+    dNodes: "Ноды",
+    dNode: (n, s, up) => `<b>${n}</b>: ${s}. ${up}`,
+    dSynced: (peers, lag) => `в синхроне, пиров ${peers}, отставание ${lag}`,
+    dSyncing: (peers, lag) => `догоняет сеть, пиров ${peers}, отставание ${lag}`,
+    dUp: (ms, r) => {
+      const d = Math.floor(ms / 864e5), h = Math.floor(ms / 36e5);
+      const w = (n, a, b, c) => (n % 10 === 1 && n % 100 !== 11 ? a : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? b : c);
+      return `Работает ${d ? `${d} ${w(d, "день", "дня", "дней")}` : `${h} ч`}, ${r ? `перезапусков: ${r}` : "без перезапусков"}.`;
+    },
+    dDisk: (free, total) => `Диск: свободно ${free} из ${total} ГБ.`,
+    dTech: "Для сверки",
+    dHash: (n, h, ok) => `${n}: блок #${h} ${ok ? "совпадает" : "НЕ совпадает"} с публичной нодой`,
+    dIssue: {
+      inactive: "валидатор не в активном наборе", silent: "валидатор давно не готовил блоков", low: "валидатор готовит заметно меньше блоков, чем положено",
+      lost: "теряется много своих блоков", hash: (n) => `${n}: финализированный блок расходится с публичной нодой`, friend: (f) => `${f}: подпись редко доходит до нашей ноды`, disk: "мало места на диске",
+    },
   },
 };
 const T = TEXT[env.BOT_LANG] || TEXT.en;
@@ -289,7 +329,7 @@ async function checkDisk() {
 function uptime(container) {
   try {
     const [started, restarts] = execFileSync("docker", ["inspect", "-f", "{{.State.StartedAt}} {{.RestartCount}}", container], { encoding: "utf8" }).trim().split(" ");
-    return T.uptime(container, started.slice(0, 19) + "Z", restarts);
+    return T.dUp(Date.now() - Date.parse(started), Number(restarts));
   } catch {
     return T.container(container, "missing");
   }
@@ -333,15 +373,20 @@ function blocksSince(node, since) {
   }
 }
 
-async function validatorLine(node) {
+// Validator section of the digest; pushes what needs attention into issues.
+async function validatorSection(node, issues) {
   const set = await activeSet(node);
-  const line = T.validator(node.name, set?.active ?? null, blocksSince(node, "24h"));
-  const sh = state.valShare;
-  const out = sh ? [line, T.share(sh.got, sh.expected, sh.hours)] : [line];
-  const day = (state.valCanon || []).filter((x) => Date.now() - x.t < 24 * 3600_000);
-  if (day.length) out.push(T.canon(day.filter((x) => x.ok).length, day.length, 24));
   const r = await rankValidators(node).catch((e) => (console.error("rank:", e.message), null));
-  if (r) out.push(T.rank(r));
+  const out = [`<b>${T.dValidator(node.name)}</b>`, T.dActive(set?.active ?? null, set?.active ? r : null)];
+  if (r) out.push(T.dBlocks(r));
+  const day = (state.valCanon || []).filter((x) => Date.now() - x.t < 24 * 3600_000);
+  const lost = day.filter((x) => !x.ok).length;
+  if (day.length) out.push(T.dLost(lost, day.length));
+  if (state.valShare) out.push(T.dShare(state.valShare.got, state.valShare.expected, state.valShare.hours));
+  if (set?.active === false) issues.push(T.dIssue.inactive);
+  if (state.valSilent) issues.push(T.dIssue.silent);
+  if (state.valLow) issues.push(T.dIssue.low);
+  if (state.valLostHigh) issues.push(T.dIssue.lost);
   return out.join("\n");
 }
 
@@ -603,36 +648,49 @@ async function checkFriends() {
   save();
 }
 
-function friendsLine() {
+function friendsSection(issues) {
   const rows = FRIENDS.map((f) => {
-    const rs = state.friends?.[f.name]?.runs || [];
+    const fs = state.friends?.[f.name] || {};
+    const rs = fs.runs || [];
     const pct = (k, n) => { const d = rs.reduce((x, r) => x + r[n], 0); return d ? Math.round((100 * rs.reduce((x, r) => x + r[k], 0)) / d) + "%" : "?"; };
-    return `${esc(f.name)}: ${pct("l", "ln")} / ${pct("p", "pn")}`;
+    if (fs.lost) issues.push(T.dIssue.friend(esc(f.name)));
+    return T.dFriend(esc(f.name), pct("l", "ln"), pct("p", "pn"));
   });
-  return rows.length ? [T.friendsDigest, ...rows].join("\n") : "";
+  return [`<b>${T.dFriends}</b>`, ...rows].join("\n");
 }
 
-// Per node a common finalized height checked against the reference, uptime, validator state and disk.
+// Verdict first, then the validator, friends and nodes in plain sentences; hashes and peer ids folded at the end.
 async function digest() {
-  const out = [`<b>${T.digest}</b> (${new Date().toISOString().slice(0, 19)}Z)`];
+  const issues = [], sections = [], nodes = [], tech = [];
   for (const node of NODES) {
     const s = await nodeStatus(node);
-    out.push("", T.status(s), uptime(node.container));
-    if (VAL_ADDR && node.name === VAL_NODE) out.push(await validatorLine(node));
-    if (node.name === VAL_NODE && FRIENDS.length) out.push(friendsLine());
+    let st;
+    if (s.container !== "running") st = T.container(node.container, s.container);
+    else if (s.rpcError) st = T.rpcDown(esc(s.rpcError));
+    else st = (s.syncing ? T.dSyncing : T.dSynced)(s.peers ?? "?", s.lag ?? "?");
+    if (s.container !== "running" || s.rpcError || s.peers === 0 || (s.lag != null && s.lag > node.maxLag)) issues.push(`${node.name}: ${st}`);
+    nodes.push(T.dNode(node.name, st, uptime(node.container)));
+    if (VAL_ADDR && node.name === VAL_NODE) sections.push(await validatorSection(node, issues));
+    if (node.name === VAL_NODE && FRIENDS.length) sections.push(friendsSection(issues));
     if (s.local != null && s.public != null) {
       const h = Math.min(s.local, s.public) - 5;
       try {
         const [a, b] = await Promise.all([finalizedHash(node.local, h), finalizedHash(node.reference, h)]);
-        out.push(`#${h} ${a} ${a === b ? "= reference" : "!= reference " + b}`);
+        tech.push(T.dHash(node.name, h, a === b), `<code>${a}</code>`);
+        if (a !== b) issues.push(T.dIssue.hash(node.name));
       } catch {}
     }
     try {
-      out.push(`peer ${await rpc(node.local, "system_localPeerId")}`);
+      tech.push(`peer <code>${await rpc(node.local, "system_localPeerId")}</code>`);
     } catch {}
   }
-  out.push("", disks().map((d) => T.disk(d.path, d.free, d.total)).join("\n"));
-  return out.join("\n");
+  const dk = disks();
+  if (dk.some((d) => d.pct < DISK_MIN_FREE_PCT)) issues.push(T.dIssue.disk);
+  nodes.push(...dk.map((d) => T.dDisk(d.free, d.total)));
+  const head = [`<b>${T.dTitle}</b>, ${T.dWhen(new Date())}`, issues.length ? [`<b>${T.dAttention}</b>`, ...issues.map((i) => "- " + i)].join("\n") : T.dAllOk];
+  const out = [...head, ...sections, [`<b>${T.dNodes}</b>`, ...nodes].join("\n")];
+  if (tech.length) out.push(`<blockquote expandable>${T.dTech}\n${tech.join("\n")}</blockquote>`);
+  return out.join("\n\n");
 }
 
 async function checkDigest() {
