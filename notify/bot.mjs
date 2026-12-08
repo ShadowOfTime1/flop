@@ -500,6 +500,15 @@ async function checkCanonical(node) {
     return;
   }
   state.valCanon = (state.valCanon || []).filter((x) => now - x.t < 24 * 3600_000);
+  // Per UTC day history, kept 90 days, for loss rates over weeks (the log and valCanon only reach back a day).
+  if (!state.valDaily) {
+    state.valDaily = {};
+    for (const x of state.valCanon) {
+      const d = (state.valDaily[new Date(x.t).toISOString().slice(0, 10)] ??= { sealed: 0, lost: 0, lostBlocks: [] });
+      d.sealed++;
+      if (!x.ok) d.lost++;
+    }
+  }
   const ready = state.valPending.filter((x) => x.n <= fin);
   for (const x of ready) {
     try {
@@ -508,7 +517,14 @@ async function checkCanonical(node) {
       return;
     }
     state.valCanon.push({ t: x.t, ok: x.ok });
+    const d = (state.valDaily[new Date(x.t).toISOString().slice(0, 10)] ??= { sealed: 0, lost: 0, lostBlocks: [] });
+    d.sealed++;
+    if (!x.ok) {
+      d.lost++;
+      d.lostBlocks.push({ n: x.n, hash: x.hash, t: x.t });
+    }
   }
+  for (const k of Object.keys(state.valDaily)) if (now - Date.parse(k) > 90 * 86400_000) delete state.valDaily[k];
   state.valPending = state.valPending.filter((x) => x.n > fin);
   const six = state.valCanon.filter((x) => now - x.t < 6 * 3600_000);
   if (six.length < 30) return;
