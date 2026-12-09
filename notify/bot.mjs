@@ -85,8 +85,9 @@ const TEXT = {
     shareOk: (n) => `[OK] FLOP ${n}: validator block share is normal again`,
     release: "New FLOP release",
     canon: (ok, all, h) => `of ${all} own blocks in ${h} h, ${ok} made it into the finalized chain (lost ${all ? ((100 * (all - ok)) / all).toFixed(1) : 0}%)`,
-    lostHigh: (n) => `[DOWN] FLOP ${n}: many own blocks are lost (not in the finalized chain)`,
-    lostOk: (n) => `[OK] FLOP ${n}: own block loss is normal again`,
+    netLost: (p) => `across the network (blocks our node saw) ${p.toFixed(1)}% are lost`,
+    lostHigh: (n) => `[DOWN] FLOP ${n}: own blocks are lost much more often than across the network`,
+    lostOk: (n) => `[OK] FLOP ${n}: own block loss is back to the network level`,
     wdRestart: (n, lag, dry) => `[RESTART] FLOP ${n}: node stopped following the chain (${lag == null ? "no height in logs or RPC" : `behind by ${lag} blocks`}), ${dry ? "dry run, NOT restarting" : "restarting the container"}`,
     wdDone: (n, ok, err) => (ok ? `[RESTART] FLOP ${n}: container restarted, waiting for it to catch up` : `[DOWN] FLOP ${n}: restart failed: ${err}`),
     wdExhausted: (n, k, h) => `[DOWN] FLOP ${n}: node still stuck after ${k} automatic restarts in ${h} h, no more restarts until it recovers. Needs a human.`,
@@ -100,7 +101,7 @@ const TEXT = {
     dValidator: (n) => `Validator (${n})`,
     dActive: (a, r) => (a == null ? "Active set could not be read." : !a ? "NOT in the active set." : r ? `In the active set, rank <b>${r.place} of ${r.total}</b> by blocks.` : "In the active set."),
     dBlocks: (r) => `<b>${r.blocks}</b> of its blocks in the chain over 24 h: ${r.ratioPct}% of the fair share, the middle of the ranking has ${r.medianPct}%.`,
-    dLost: (lost, all) => `Lost ${((100 * lost) / all).toFixed(1)}% of own blocks (${lost} of ${all}): other blocks took their place.`,
+    dLost: (lost, all, net) => `Lost ${((100 * lost) / all).toFixed(1)}% of own blocks (${lost} of ${all}): other blocks took their place.${net == null ? "" : ` Across the network: ${net.toFixed(1)}%.`}`,
     dShare: (got, exp, h) => `Last ${h} h: ${got} blocks, about ${exp} expected.`,
     dFriends: "Friends' signatures in finality over 24 h",
     dFriend: (f, l, p) => `${f}: ${l} here, ${p} on the public node`,
@@ -175,8 +176,9 @@ const TEXT = {
     shareOk: (n) => `[OK] FLOP ${n}: доля блоков валидатора снова в норме`,
     release: "Новый релиз FLOP",
     canon: (ok, all, h) => `из ${all} своих блоков за ${h} ч в финализированную цепь попало ${ok} (потеряно ${all ? ((100 * (all - ok)) / all).toFixed(1) : 0}%)`,
-    lostHigh: (n) => `[СБОЙ] FLOP ${n}: много своих блоков теряется (не попали в финализированную цепь)`,
-    lostOk: (n) => `[OK] FLOP ${n}: потери своих блоков снова в норме`,
+    netLost: (p) => `по сети (блоки, которые видела наша нода) теряется ${p.toFixed(1)}%`,
+    lostHigh: (n) => `[СБОЙ] FLOP ${n}: свои блоки теряются заметно чаще, чем в среднем по сети`,
+    lostOk: (n) => `[OK] FLOP ${n}: потери своих блоков снова на уровне сети`,
     wdRestart: (n, lag, dry) => `[ПЕРЕЗАПУСК] FLOP ${n}: нода перестала идти за сетью (${lag == null ? "высоты нет ни в логах, ни в RPC" : `отстала на ${lag} блоков`}), ${dry ? "тестовый режим, НЕ перезапускаю" : "перезапускаю контейнер"}`,
     wdDone: (n, ok, err) => (ok ? `[ПЕРЕЗАПУСК] FLOP ${n}: контейнер перезапущен, ждём, пока догонит сеть` : `[СБОЙ] FLOP ${n}: перезапуск не удался: ${err}`),
     wdExhausted: (n, k, h) => `[СБОЙ] FLOP ${n}: нода всё ещё стоит после ${k} автоперезапусков за ${h} ч, больше не перезапускаю, пока не восстановится. Нужен человек.`,
@@ -190,7 +192,7 @@ const TEXT = {
     dValidator: (n) => `Валидатор (${n})`,
     dActive: (a, r) => (a == null ? "Не удалось прочитать активный набор." : !a ? "НЕ в активном наборе." : r ? `В активном наборе, место <b>${r.place} из ${r.total}</b> по блокам.` : "В активном наборе."),
     dBlocks: (r) => `За сутки в цепи <b>${r.blocks}</b> его блоков: ${r.ratioPct}% от положенной доли, у середины рейтинга ${r.medianPct}%.`,
-    dLost: (lost, all) => `Потеряно ${((100 * lost) / all).toFixed(1)}% своих блоков (${lost} из ${all}): их место заняли чужие.`,
+    dLost: (lost, all, net) => `Потеряно ${((100 * lost) / all).toFixed(1)}% своих блоков (${lost} из ${all}): их место заняли чужие.${net == null ? "" : ` По сети: ${net.toFixed(1)}%.`}`,
     dShare: (got, exp, h) => `За последние ${h} ч: ${got} блоков при ожидаемых ${exp}.`,
     dFriends: "Подписи друзей в финализации за сутки",
     dFriend: (f, l, p) => `${f}: у нас ${l}, на публичной ноде ${p}`,
@@ -381,7 +383,7 @@ async function validatorSection(node, issues) {
   if (r) out.push(T.dBlocks(r));
   const day = (state.valCanon || []).filter((x) => Date.now() - x.t < 24 * 3600_000);
   const lost = day.filter((x) => !x.ok).length;
-  if (day.length) out.push(T.dLost(lost, day.length));
+  if (day.length) out.push(T.dLost(lost, day.length, netLostPct(24)));
   if (state.valShare) out.push(T.dShare(state.valShare.got, state.valShare.expected, state.valShare.hours));
   if (set?.active === false) issues.push(T.dIssue.inactive);
   if (state.valSilent) issues.push(T.dIssue.silent);
@@ -476,14 +478,16 @@ async function rankValidators(node, hours = 24) {
 }
 
 // Own blocks ("Pre-sealed ... Hash now 0x...") checked against the canonical hash at their height once finalized.
-// A lost block is one that some other block replaced. Alerts when over 20% of the last 6 h are lost (at least 30
-// blocks), clears under 12%.
+// A lost block is one that some other block replaced. Network loss comes from every block our node imported
+// ("Imported #N (parent → hash)", sampled every 10th height): the share whose hash is not canonical once finalized.
+// Alerts when over 20% of own blocks in the last 6 h are lost (at least 30 blocks) and that is 10 points above the
+// network; clears when under 12% or within 5 points of the network.
 async function checkCanonical(node) {
   const now = Date.now();
   const since = new Date(state.valSealedAt || now - 600_000).toISOString();
   let out = "";
   try {
-    out = execFileSync("sh", ["-c", 'docker logs --since "$2" "$1" 2>&1 | grep "Pre-sealed block for proposal" || true', "sh", node.container, since], { encoding: "utf8", maxBuffer: 16 << 20 });
+    out = execFileSync("sh", ["-c", 'docker logs --since "$2" "$1" 2>&1 | grep -E "Pre-sealed block for proposal|Imported #[0-9]*0 " || true', "sh", node.container, since], { encoding: "utf8", maxBuffer: 16 << 20 });
   } catch {
     return;
   }
@@ -492,6 +496,11 @@ async function checkCanonical(node) {
   const known = new Set(state.valPending.map((x) => x.hash));
   for (const m of out.matchAll(/proposal at (\d+)\. Hash now (0x[0-9a-f]+)/g)) {
     if (!known.has(m[2])) state.valPending.push({ n: Number(m[1]), hash: m[2], t: now });
+  }
+  state.netPending ??= {};
+  for (const m of out.matchAll(/Imported #(\d+) \(\S+ → (0x[0-9a-f]{4}…[0-9a-f]{4})\)/g)) {
+    const hs = (state.netPending[m[1]] ??= []);
+    if (!hs.includes(m[2])) hs.push(m[2]);
   }
   let fin;
   try {
@@ -526,14 +535,43 @@ async function checkCanonical(node) {
   }
   for (const k of Object.keys(state.valDaily)) if (now - Date.parse(k) > 90 * 86400_000) delete state.valDaily[k];
   state.valPending = state.valPending.filter((x) => x.n > fin);
+  const heights = Object.keys(state.netPending).map(Number).filter((n) => n <= fin);
+  if (heights.length) {
+    let canon;
+    try {
+      canon = await rpcBatch(node.local, heights.map((n) => ["chain_getBlockHash", [n]]));
+    } catch {
+      canon = null;
+    }
+    if (canon) {
+      let all = 0, lost = 0;
+      heights.forEach((n, i) => {
+        const c = canon[i] && `${canon[i].slice(0, 6)}…${canon[i].slice(-4)}`;
+        for (const h of state.netPending[n]) (all++, h !== c && lost++);
+        delete state.netPending[n];
+      });
+      state.netLost = (state.netLost || []).filter((x) => now - x.t < 24 * 3600_000);
+      if (all) state.netLost.push({ t: now, all, lost });
+    }
+  }
   const six = state.valCanon.filter((x) => now - x.t < 6 * 3600_000);
   if (six.length < 30) return;
   const lost = six.filter((x) => !x.ok).length / six.length;
-  const high = state.valLostHigh ? lost > 0.12 : lost > 0.2;
-  const text = T.canon(six.length - six.filter((x) => !x.ok).length, six.length, 6);
+  const netPct = netLostPct(6);
+  const net = netPct == null ? 0 : netPct / 100;
+  const high = state.valLostHigh ? lost > 0.12 && lost > net + 0.05 : lost > 0.2 && lost > net + 0.1;
+  let text = T.canon(six.length - six.filter((x) => !x.ok).length, six.length, 6);
+  if (netPct != null) text += `\n${T.netLost(netPct)}`;
   if (high && !state.valLostHigh) await send(`<b>${T.lostHigh(node.name)}</b>\n${text}`);
   else if (!high && state.valLostHigh) await send(`<b>${T.lostOk(node.name)}</b>\n${text}`);
   state.valLostHigh = high;
+}
+
+// Share of blocks our node imported over the last `hours` that did not end up canonical, or null with under 200 seen.
+function netLostPct(hours) {
+  const xs = (state.netLost || []).filter((x) => Date.now() - x.t < hours * 3600_000);
+  const all = xs.reduce((a, x) => a + x.all, 0);
+  return all < 200 ? null : (100 * xs.reduce((a, x) => a + x.lost, 0)) / all;
 }
 
 // Compares blocks we prepared over the last ~6 h with what our share of the finalized blocks would give,
