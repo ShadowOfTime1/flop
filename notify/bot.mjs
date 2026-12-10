@@ -480,8 +480,9 @@ async function rankValidators(node, hours = 24) {
 // Own blocks ("Pre-sealed ... Hash now 0x...") checked against the canonical hash at their height once finalized.
 // A lost block is one that some other block replaced. Network loss comes from every block our node imported
 // ("Imported #N (parent → hash)", sampled every 10th height): the share whose hash is not canonical once finalized.
-// Alerts when over 20% of own blocks in the last 6 h are lost (at least 30 blocks) and that is 10 points above the
-// network; clears when under 12% or within 5 points of the network.
+// Alerts when over 20% of own blocks in the last 6 h are lost (at least 30 blocks) and the excess over the network
+// rate is beyond chance: z > 3 (binomial, own block count at the network rate). Clears when under 12% or z < 1.5.
+// Without a network rate it falls back to 20% / 12%.
 async function checkCanonical(node) {
   const now = Date.now();
   const since = new Date(state.valSealedAt || now - 600_000).toISOString();
@@ -558,8 +559,12 @@ async function checkCanonical(node) {
   if (six.length < 30) return;
   const lost = six.filter((x) => !x.ok).length / six.length;
   const netPct = netLostPct(6);
-  const net = netPct == null ? 0 : netPct / 100;
-  const high = state.valLostHigh ? lost > 0.12 && lost > net + 0.05 : lost > 0.2 && lost > net + 0.1;
+  let z = Infinity;
+  if (netPct != null) {
+    const p = Math.min(Math.max(netPct / 100, 0.01), 0.99);
+    z = (lost * six.length - p * six.length) / Math.sqrt(six.length * p * (1 - p));
+  }
+  const high = state.valLostHigh ? lost > 0.12 && z > 1.5 : lost > 0.2 && z > 3;
   let text = T.canon(six.length - six.filter((x) => !x.ok).length, six.length, 6);
   if (netPct != null) text += `\n${T.netLost(netPct)}`;
   if (high && !state.valLostHigh) await send(`<b>${T.lostHigh(node.name)}</b>\n${text}`);
