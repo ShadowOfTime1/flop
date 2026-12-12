@@ -418,10 +418,10 @@ async function checkValidator() {
   save();
 }
 
-async function rpcBatch(url, calls) {
+async function rpcBatch(url, calls, chunk = 500) {
   const out = [];
-  for (let i = 0; i < calls.length; i += 500) {
-    const body = calls.slice(i, i + 500).map(([method, params], id) => ({ id, jsonrpc: "2.0", method, params }));
+  for (let i = 0; i < calls.length; i += chunk) {
+    const body = calls.slice(i, i + chunk).map(([method, params], id) => ({ id, jsonrpc: "2.0", method, params }));
     const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(60_000) });
     const res = await r.json();
     if (!Array.isArray(res)) throw new Error(res.error?.message || "batch failed");
@@ -663,8 +663,9 @@ async function checkFriends() {
   if (!nums.length) return;
   const hashes = await rpcBatch(node.local, nums.map((n) => ["chain_getBlockHash", [n]]));
   const [local, pub] = await Promise.all([
-    rpcBatch(node.local, hashes.map((h) => ["chain_getBlock", [h]])),
-    rpcBatch(node.reference, hashes.map((h) => ["chain_getBlock", [h]])),
+    // Full blocks: small batches, the node refuses responses over its size limit.
+    rpcBatch(node.local, hashes.map((h) => ["chain_getBlock", [h]]), 20),
+    rpcBatch(node.reference, hashes.map((h) => ["chain_getBlock", [h]]), 20),
   ]);
   // Committee seats per Aleph session, read at its first block.
   const sessions = [...new Set(nums.map((n) => Math.floor(n / ALEPH_SESSION)))];
