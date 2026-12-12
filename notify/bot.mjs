@@ -937,9 +937,9 @@ async function checkIssues() {
 // Menu: one button per section, each answered with a fresh message that carries the keyboard again.
 const MENU = {
   en: {
-    btn: { status: "Status", validator: "Validator", sync: "Sync", versions: "Versions", blocks: "Blocks", rewards: "Rewards", disk: "Disk", help: "Help", lang: "English → Русский" },
+    btn: { status: "📟 Status", validator: "🏛 Validator", sync: "🔄 Sync", versions: "🧩 Versions", blocks: "🧱 Blocks", rewards: "💰 Rewards", disk: "💾 Disk", help: "❓ Help", lang: "🌐 English → Русский" },
     title: (x) => `FLOP Testnet · ${x}`,
-    at: (d) => `${d.toISOString().slice(8, 10)}.${d.toISOString().slice(5, 7)} ${d.toISOString().slice(11, 16)} UTC`,
+    at: (d) => `🕒 ${d.toISOString().slice(8, 10)}.${d.toISOString().slice(5, 7)} ${d.toISOString().slice(11, 16)} UTC`,
     yes: "yes", no: "no", unknown: "could not read",
     allOk: "No open alerts.",
     openAlerts: "Open alerts:",
@@ -970,9 +970,9 @@ const MENU = {
       "Alerts come by themselves: node down or behind, validator out of the set or silent, losses beyond chance, low disk, new releases and replies in our issues. Daily digest once a day; /digest on demand.",
   },
   ru: {
-    btn: { status: "Статус", validator: "Валидатор", sync: "Синхронизация", versions: "Версии", blocks: "Блоки", rewards: "Награды", disk: "Диск", help: "Помощь", lang: "Русский → English" },
+    btn: { status: "📟 Статус", validator: "🏛 Валидатор", sync: "🔄 Синхронизация", versions: "🧩 Версии", blocks: "🧱 Блоки", rewards: "💰 Награды", disk: "💾 Диск", help: "❓ Помощь", lang: "🌐 Русский → English" },
     title: (x) => `FLOP Testnet · ${x}`,
-    at: (d) => `${d.toISOString().slice(8, 10)}.${d.toISOString().slice(5, 7)} ${d.toISOString().slice(11, 16)} UTC`,
+    at: (d) => `🕒 ${d.toISOString().slice(8, 10)}.${d.toISOString().slice(5, 7)} ${d.toISOString().slice(11, 16)} UTC`,
     yes: "да", no: "нет", unknown: "не удалось прочитать",
     allOk: "Открытых тревог нет.",
     openAlerts: "Открытые тревоги:",
