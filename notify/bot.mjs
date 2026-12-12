@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync, existsSync, statfsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import * as wd from "./watchdog.mjs";
+import { blake2b } from "./blake2b.mjs";
 
 const DIR = process.env.FLOP_NOTIFY_DIR || new URL(".", import.meta.url).pathname;
 const ENV = join(DIR, ".env");
@@ -71,7 +72,7 @@ const TEXT = {
     state: (n, st) => `${n}: issue ${TEXT.ru.stateNames[st] || st}`,
     linked: "Connected. Commands: /status",
     help: "Commands:\n/status - node state\n/digest - daily digest\n/help - this list",
-    commands: [["status", "Node state"], ["digest", "Daily digest"], ["help", "List of commands"]],
+    commands: [["menu", "Menu with sections"], ["status", "Node state"], ["digest", "Daily digest"], ["help", "What the bot does"]],
     disk: (p, free, total) => `disk ${p}: ${free} GB free of ${total} GB`,
     diskLow: "[DISK] free space is low",
     diskOk: "[OK] disk space is fine again",
@@ -162,7 +163,7 @@ const TEXT = {
     state: (n, st) => `${n}: issue ${st}`,
     linked: "Подключено. Команды: /status",
     help: "Команды:\n/status - состояние нод\n/digest - ежедневная сводка\n/help - этот список",
-    commands: [["status", "Состояние нод"], ["digest", "Ежедневная сводка"], ["help", "Список команд"]],
+    commands: [["menu", "Меню с разделами"], ["status", "Состояние нод"], ["digest", "Ежедневная сводка"], ["help", "Что умеет бот"]],
     disk: (p, free, total) => `диск ${p}: свободно ${free} из ${total} ГБ`,
     diskLow: "[ДИСК] мало свободного места",
     diskOk: "[OK] места на диске снова достаточно",
@@ -214,9 +215,8 @@ const TEXT = {
     },
   },
 };
-const T = TEXT[env.BOT_LANG] || TEXT.en;
-
 const state = existsSync(STATE) ? JSON.parse(readFileSync(STATE, "utf8")) : {};
+let T = TEXT[state.lang || env.BOT_LANG] || TEXT.en;
 const save = () => writeFileSync(STATE, JSON.stringify(state, null, 2), { mode: 0o600 });
 const esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -231,9 +231,10 @@ async function tg(method, body) {
   return r.json();
 }
 
+// Every message carries the menu keyboard, so a section is one tap away from any alert.
 function send(text) {
   if (!CHAT) return;
-  return tg("sendMessage", { chat_id: CHAT, text, parse_mode: "HTML", disable_web_page_preview: true })
+  return tg("sendMessage", { chat_id: CHAT, text, parse_mode: "HTML", disable_web_page_preview: true, reply_markup: keyboard() })
     .catch((e) => console.error("send:", e.message));
 }
 
@@ -411,6 +412,7 @@ async function checkValidator() {
       state.valSilent = silent;
     }
     await checkShare(node, set.size);
+    await recordBalance(node).catch((e) => console.error("balance:", e.message));
     await checkCanonical(node);
   } else state.valSamples = [];
   save();
@@ -931,6 +933,251 @@ async function checkIssues() {
   for (const key of ISSUES) await checkIssue(key);
 }
 
+// Menu: one button per section, each answered with a fresh message that carries the keyboard again.
+const MENU = {
+  en: {
+    btn: { status: "Status", validator: "Validator", sync: "Sync", versions: "Versions", blocks: "Blocks", rewards: "Rewards", disk: "Disk", help: "Help", lang: "English → Русский" },
+    title: (x) => `FLOP Testnet · ${x}`,
+    at: (d) => `${d.toISOString().slice(8, 10)}.${d.toISOString().slice(5, 7)} ${d.toISOString().slice(11, 16)} UTC`,
+    yes: "yes", no: "no", unknown: "could not read",
+    allOk: "No open alerts.",
+    openAlerts: "Open alerts:",
+    alert: { silent: "no blocks prepared for a while", low: "block share far below expected", lost: "own blocks lost far more often than the network", disk: "low disk space", node: (n, p) => `${n}: ${p}` },
+    active: (a) => `Validator in the active set: ${a}`,
+    committee: (c) => `In the finality committee this session: ${c}`,
+    session: (n, left) => `Aleph session ${n}, ${left} blocks to the next one`,
+    addr: (a) => `Address <code>${a}</code>`,
+    syncNode: (s) => `best #${s.best ?? "?"}, finalized #${s.local ?? "?"}, network #${s.public ?? "?"}\nbehind by ${s.lag ?? "?"} blocks, ${s.peers ?? "?"} peers, ${s.syncing ? "catching up" : "in sync"}`,
+    hash: (h, ok) => `block #${h} ${ok ? "matches" : "DOES NOT match"} the public node`,
+    version: (v, img) => `node ${v ?? "?"}\n<code>${img}</code>`,
+    latestTag: (t) => `newest node image tag: ${t}`,
+    latestBundle: (b) => `newest operator bundle: ${b}`,
+    containers: "Containers",
+    blocksDay: (all, lost, net) => `24 h: ${all} own blocks, lost ${lost} (${all ? ((100 * lost) / all).toFixed(1) : 0}%)${net == null ? "" : `, network ${net.toFixed(1)}%`}`,
+    blocks6: (all, lost, net) => `6 h: ${all} own blocks, lost ${lost} (${all ? ((100 * lost) / all).toFixed(1) : 0}%)${net == null ? "" : `, network ${net.toFixed(1)}%`}`,
+    lastBlock: (min) => `last own block ${min} min ago`,
+    byDay: "By day (sealed / lost)",
+    free: (x) => `Free balance · ${x} FLOP`,
+    reserved: (x) => `Reserved · ${x} FLOP`,
+    frozen: (x) => `Frozen · ${x} FLOP`,
+    change: (h, x) => `Change over ${h} · ${x} FLOP`,
+    spans: ["1 h", "24 h", "7 days"],
+    noHistory: "Change: the bot started recording the balance recently, the first figure comes in an hour.",
+    help:
+      "Sections:\nStatus: nodes and open alerts.\nValidator: active set, rank by blocks, finality committee.\nSync: heights, lag, peers, hash cross-check.\n" +
+      "Versions: what runs and the newest published images.\nBlocks: own blocks and losses against the network.\nRewards: account balance and its change.\nDisk: free space.\n\n" +
+      "Alerts come by themselves: node down or behind, validator out of the set or silent, losses beyond chance, low disk, new releases and replies in our issues. Daily digest once a day; /digest on demand.",
+  },
+  ru: {
+    btn: { status: "Статус", validator: "Валидатор", sync: "Синхронизация", versions: "Версии", blocks: "Блоки", rewards: "Награды", disk: "Диск", help: "Помощь", lang: "Русский → English" },
+    title: (x) => `FLOP Testnet · ${x}`,
+    at: (d) => `${d.toISOString().slice(8, 10)}.${d.toISOString().slice(5, 7)} ${d.toISOString().slice(11, 16)} UTC`,
+    yes: "да", no: "нет", unknown: "не удалось прочитать",
+    allOk: "Открытых тревог нет.",
+    openAlerts: "Открытые тревоги:",
+    alert: { silent: "давно нет своих блоков", low: "доля блоков заметно ниже положенной", lost: "свои блоки теряются заметно чаще, чем по сети", disk: "мало места на диске", node: (n, p) => `${n}: ${p}` },
+    active: (a) => `Валидатор в активном наборе: ${a}`,
+    committee: (c) => `В комитете финализации в этой сессии: ${c}`,
+    session: (n, left) => `Сессия Aleph ${n}, до следующей ${left} блоков`,
+    addr: (a) => `Адрес <code>${a}</code>`,
+    syncNode: (s) => `лучший #${s.best ?? "?"}, финализирован #${s.local ?? "?"}, у сети #${s.public ?? "?"}\nотставание ${s.lag ?? "?"} блоков, пиров ${s.peers ?? "?"}, ${s.syncing ? "догоняет сеть" : "в синхроне"}`,
+    hash: (h, ok) => `блок #${h} ${ok ? "совпадает" : "НЕ совпадает"} с публичной нодой`,
+    version: (v, img) => `нода ${v ?? "?"}\n<code>${img}</code>`,
+    latestTag: (t) => `новейший тег образа ноды: ${t}`,
+    latestBundle: (b) => `новейший бандл оператора: ${b}`,
+    containers: "Контейнеры",
+    blocksDay: (all, lost, net) => `24 ч: своих блоков ${all}, потеряно ${lost} (${all ? ((100 * lost) / all).toFixed(1) : 0}%)${net == null ? "" : `, по сети ${net.toFixed(1)}%`}`,
+    blocks6: (all, lost, net) => `6 ч: своих блоков ${all}, потеряно ${lost} (${all ? ((100 * lost) / all).toFixed(1) : 0}%)${net == null ? "" : `, по сети ${net.toFixed(1)}%`}`,
+    lastBlock: (min) => `последний свой блок ${min} мин назад`,
+    byDay: "По дням (собрано / потеряно)",
+    free: (x) => `Свободный баланс · ${x} FLOP`,
+    reserved: (x) => `Зарезервировано · ${x} FLOP`,
+    frozen: (x) => `Заморожено · ${x} FLOP`,
+    change: (h, x) => `Изменение за ${h} · ${x} FLOP`,
+    spans: ["1 ч", "24 ч", "7 дней"],
+    noHistory: "Изменение: бот только начал записывать баланс, первая цифра появится через час.",
+    help:
+      "Разделы:\nСтатус: ноды и открытые тревоги.\nВалидатор: активный набор, место по блокам, комитет финализации.\nСинхронизация: высоты, отставание, пиры, сверка хеша.\n" +
+      "Версии: что запущено и новейшие опубликованные образы.\nБлоки: свои блоки и потери в сравнении с сетью.\nНаграды: баланс аккаунта и его изменение.\nДиск: свободное место.\n\n" +
+      "Тревоги приходят сами: нода упала или отстала, валидатор вышел из набора или молчит, потери выше случайных, мало места, новые релизы и ответы в наших issue. Сводка раз в сутки, /digest по запросу.",
+  },
+};
+const MT = () => MENU[state.lang || env.BOT_LANG] || MENU.en;
+
+function keyboard() {
+  const b = MT().btn, k = (x) => ({ text: b[x], callback_data: x });
+  return { inline_keyboard: [[k("status"), k("validator")], [k("sync"), k("versions")], [k("blocks"), k("rewards")], [k("disk"), k("help")], [k("lang")]] };
+}
+
+async function onButton(data) {
+  if (data === "lang") {
+    state.lang = (state.lang || env.BOT_LANG) === "ru" ? "en" : "ru";
+    T = TEXT[state.lang] || TEXT.en;
+    save();
+    tg("setMyCommands", { commands: T.commands.map(([command, description]) => ({ command, description })) }).catch(() => {});
+    return send(await section("help"));
+  }
+  if (MT().btn[data]) return send(await section(data));
+}
+
+async function section(name) {
+  const m = MT();
+  let body;
+  try {
+    body = await SECTIONS[name]();
+  } catch (e) {
+    body = `${m.unknown}: ${esc(e.message)}`;
+  }
+  return `<b>${m.title(m.btn[name])}</b>\n${body}\n\n${m.at(new Date())}`;
+}
+
+const valNode = () => NODES.find((n) => n.name === VAL_NODE);
+const fmtFlop = (x) => (Number(x) / 1e18).toLocaleString("en-US", { minimumFractionDigits: 4, maximumFractionDigits: 4 });
+
+// System.Account of our validator: AccountInfo { nonce, consumers, providers, sufficients: u32; free, reserved, frozen, flags: u128 }.
+async function balance(node) {
+  const pk = ss58Key(VAL_ADDR);
+  const key = "0x26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9" + blake2b(Buffer.from(pk, "hex"), 16).toString("hex") + pk;
+  const hex = await rpc(node.local, "state_getStorage", [key]);
+  if (!hex) return { free: 0n, reserved: 0n, frozen: 0n };
+  const b = Buffer.from(hex.slice(2), "hex");
+  const u128 = (o) => b.readBigUInt64LE(o) + (b.readBigUInt64LE(o + 8) << 64n);
+  return { free: u128(16), reserved: u128(32), frozen: u128(48) };
+}
+
+// Hourly free-balance samples, kept 8 days, for the change shown under Rewards.
+async function recordBalance(node) {
+  state.balHist ??= [];
+  const last = state.balHist.at(-1);
+  if (last && Date.now() - last.t < 3600_000) return;
+  const b = await balance(node);
+  state.balHist.push({ t: Date.now(), free: b.free.toString() });
+  state.balHist = state.balHist.filter((x) => Date.now() - x.t < 8 * 864e5);
+}
+
+function openAlerts() {
+  const m = MT(), out = [];
+  for (const node of NODES) if (state.nodes?.[node.name]?.alert) out.push(m.alert.node(node.name, state.nodes[node.name].alert.split("|").join(", ")));
+  if (state.valSilent) out.push(m.alert.silent);
+  if (state.valLow) out.push(m.alert.low);
+  if (state.valLostHigh) out.push(m.alert.lost);
+  if (state.diskAlert) out.push(m.alert.disk);
+  return out;
+}
+
+const containersOf = (container) => {
+  try {
+    const project = execFileSync("docker", ["inspect", "-f", '{{index .Config.Labels "com.docker.compose.project"}}', container], { encoding: "utf8" }).trim();
+    return execFileSync("docker", ["ps", "-a", "--filter", `label=com.docker.compose.project=${project}`, "--format", "{{.Names}}|{{.Image}}|{{.Status}}"], { encoding: "utf8" })
+      .trim().split("\n").filter(Boolean).map((l) => l.split("|"));
+  } catch {
+    return [];
+  }
+};
+const verCmp = (a, b) => { const x = a.match(/\d+/g).map(Number), y = b.match(/\d+/g).map(Number); for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0); return 0; };
+
+const SECTIONS = {
+  async status() {
+    const m = MT(), out = [];
+    for (const node of NODES) {
+      const s = await nodeStatus(node);
+      let st;
+      if (s.container !== "running") st = T.container(node.container, s.container);
+      else if (s.rpcError) st = T.rpcDown(esc(s.rpcError));
+      else st = (s.syncing ? T.dSyncing : T.dSynced)(s.peers ?? "?", s.lag ?? "?");
+      out.push(T.dNode(node.name, st, uptime(node.container)));
+    }
+    if (VAL_ADDR) out.push(m.active(state.valActive == null ? m.unknown : state.valActive ? m.yes : m.no));
+    const a = openAlerts();
+    out.push(a.length ? [`<b>${m.openAlerts}</b>`, ...a.map((x) => "- " + x)].join("\n") : m.allOk);
+    return out.join("\n");
+  },
+  async validator() {
+    const m = MT(), node = valNode();
+    if (!VAL_ADDR || !node) return m.unknown;
+    const out = [(await validatorSection(node, [])).split("\n").slice(1).join("\n")];
+    const best = parseInt((await rpc(node.local, "chain_getHeader")).number, 16);
+    const sess = Math.floor(best / ALEPH_SESSION);
+    const start = await rpc(node.local, "chain_getBlockHash", [sess * ALEPH_SESSION]);
+    const [cc, sv] = await Promise.all([rpc(node.local, "state_getStorage", [KEY_ALEPH_COMMITTEE, start]), rpc(node.local, "state_getStorage", [SESSION_VALIDATORS, start])]);
+    const set = new Set(accounts(sv)), inC = accounts(cc).filter((x) => set.has(x)).includes(ss58Key(VAL_ADDR));
+    out.push(m.committee(inC ? m.yes : m.no), m.session(sess, (sess + 1) * ALEPH_SESSION - best), m.addr(VAL_ADDR));
+    return out.join("\n");
+  },
+  async sync() {
+    const m = MT(), out = [];
+    for (const node of NODES) {
+      const s = await nodeStatus(node);
+      try { s.best = parseInt((await rpc(node.local, "chain_getHeader")).number, 16); } catch {}
+      const lines = [`<b>${node.name}</b>`, m.syncNode(s)];
+      if (s.local != null && s.public != null) {
+        const h = Math.min(s.local, s.public) - 5;
+        try {
+          const [a, b] = await Promise.all([finalizedHash(node.local, h), finalizedHash(node.reference, h)]);
+          lines.push(m.hash(h, a === b));
+        } catch {}
+      }
+      out.push(lines.join("\n"));
+    }
+    return out.join("\n\n");
+  },
+  async versions() {
+    const m = MT(), out = [];
+    for (const node of NODES) {
+      let v = null;
+      try { v = await rpc(node.local, "system_version"); } catch {}
+      let img = "?";
+      try { img = execFileSync("docker", ["inspect", "-f", "{{.Config.Image}}", node.container], { encoding: "utf8" }).trim(); } catch {}
+      out.push(`<b>${node.name}</b>\n${m.version(esc(v ?? "?"), esc(img.replace(/@sha256:(\w{8})\w+/, "@sha256:$1…")))}`);
+    }
+    const node = valNode();
+    if (node) {
+      const cs = containersOf(node.container).filter(([n]) => n !== node.container);
+      if (cs.length) out.push(`<b>${m.containers}</b>\n` + cs.map(([n, i, st]) => `${esc(n)}: <code>${esc(i.replace(/@sha256:(\w{8})\w+/, "@sha256:$1…"))}</code>, ${esc(st)}`).join("\n"));
+    }
+    const latest = [];
+    for (const img of IMAGES) { const tags = state.seen?.[img] || []; if (tags.length) latest.push(m.latestTag(tags.slice().sort(verCmp).at(-1))); }
+    const bundles = Object.values(state.seen || {}).flat().filter((k) => typeof k === "string" && /validator-public-testnet-.*\.tar\.gz$/.test(k)).map((k) => k.split(": ").pop());
+    if (bundles.length) latest.push(m.latestBundle(bundles.sort(verCmp).at(-1)));
+    if (latest.length) out.push(latest.join("\n"));
+    return out.join("\n\n");
+  },
+  async blocks() {
+    const m = MT(), now = Date.now(), c = state.valCanon || [];
+    const win = (h) => c.filter((x) => now - x.t < h * 3600_000);
+    const d = win(24), s = win(6);
+    const out = [m.blocksDay(d.length, d.filter((x) => !x.ok).length, netLostPct(24)), m.blocks6(s.length, s.filter((x) => !x.ok).length, netLostPct(6))];
+    if (state.valShare) out.push(T.dShare(state.valShare.got, state.valShare.expected, state.valShare.hours));
+    const lastT = Math.max(0, ...(state.valPending || []).map((x) => x.t), ...c.map((x) => x.t));
+    if (lastT) out.push(m.lastBlock(Math.round((now - lastT) / 60_000)));
+    const days = Object.entries(state.valDaily || {}).sort().slice(-7);
+    if (days.length) out.push(`\n<b>${m.byDay}</b>\n` + days.map(([k, v]) => `${k.slice(8, 10)}.${k.slice(5, 7)}: ${v.sealed} / ${v.lost} (${v.sealed ? ((100 * v.lost) / v.sealed).toFixed(1) : 0}%)`).join("\n"));
+    return out.join("\n");
+  },
+  async rewards() {
+    const m = MT(), node = valNode();
+    if (!VAL_ADDR || !node) return m.unknown;
+    const b = await balance(node);
+    const out = [m.free(fmtFlop(b.free)), m.reserved(fmtFlop(b.reserved))];
+    if (b.frozen) out.push(m.frozen(fmtFlop(b.frozen)));
+    const h = state.balHist || [];
+    const delta = (hours, label) => {
+      const ref = h.filter((x) => Date.now() - x.t >= hours * 3600_000 - 1800_000).at(-1);
+      if (ref) out.push(m.change(label, (b.free >= BigInt(ref.free) ? "+" : "") + fmtFlop(b.free - BigInt(ref.free))));
+      return !!ref;
+    };
+    const any = [delta(1, m.spans[0]), delta(24, m.spans[1]), delta(168, m.spans[2])].some(Boolean);
+    if (!any) out.push(m.noHistory);
+    return out.join("\n");
+  },
+  async disk() {
+    return disks().map((d) => `${DISK_PATHS.length > 1 ? esc(d.path) + ": " : ""}${T.dDisk(d.free, d.total).replace(/\.$/, "")} (${d.pct.toFixed(0)}%)`).join("\n");
+  },
+  async help() {
+    return MT().help;
+  },
+};
+
 // The first chat that sends /start becomes the owner; everyone else is ignored.
 async function poll() {
   let offset = state.offset || 0;
@@ -939,6 +1186,12 @@ async function poll() {
       const r = await tg("getUpdates", { offset, timeout: 50 });
       for (const u of r.result || []) {
         offset = u.update_id + 1;
+        const q = u.callback_query;
+        if (q) {
+          await tg("answerCallbackQuery", { callback_query_id: q.id }).catch(() => {});
+          if (String(q.message?.chat?.id) === CHAT) await onButton(q.data);
+          continue;
+        }
         const m = u.message;
         if (!m?.text) continue;
         const from = String(m.chat.id);
@@ -950,8 +1203,9 @@ async function poll() {
         }
         if (from !== CHAT) continue;
         if (m.text === "/status") await send(await statusAll());
+        else if (m.text === "/menu") await send(await section("status"));
         else if (m.text === "/digest") await send(await digest());
-        else if (m.text === "/start" || m.text === "/help") await send(T.help);
+        else if (m.text === "/start" || m.text === "/help") await send(await section("help"));
       }
       state.offset = offset;
       save();
