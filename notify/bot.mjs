@@ -89,6 +89,8 @@ const TEXT = {
     netLost: (p) => `across the network (blocks our node saw) ${p.toFixed(1)}% are lost`,
     lostHigh: (n) => `[DOWN] FLOP ${n}: own blocks are lost much more often than across the network`,
     lostOk: (n) => `[OK] FLOP ${n}: own block loss is back to the network level`,
+    daAudits: (items) => `[NEWS] FLOP: DA audits have started on the chain (${items}). Our DA shares one read limit among all clients (#3220): time to decide on the --trusted-proxy fix`,
+    daAuditFail: (n, total) => `[DOWN] FLOP: our DA failed ${n} audit(s), ${total} in total`,
     wdRestart: (n, lag, dry) => `[RESTART] FLOP ${n}: node stopped following the chain (${lag == null ? "no height in logs or RPC" : `behind by ${lag} blocks`}), ${dry ? "dry run, NOT restarting" : "restarting the container"}`,
     wdDone: (n, ok, err) => (ok ? `[RESTART] FLOP ${n}: container restarted, waiting for it to catch up` : `[DOWN] FLOP ${n}: restart failed: ${err}`),
     wdExhausted: (n, k, h) => `[DOWN] FLOP ${n}: node still stuck after ${k} automatic restarts in ${h} h, no more restarts until it recovers. Needs a human.`,
@@ -180,6 +182,8 @@ const TEXT = {
     netLost: (p) => `по сети (блоки, которые видела наша нода) теряется ${p.toFixed(1)}%`,
     lostHigh: (n) => `[СБОЙ] FLOP ${n}: свои блоки теряются заметно чаще, чем в среднем по сети`,
     lostOk: (n) => `[OK] FLOP ${n}: потери своих блоков снова на уровне сети`,
+    daAudits: (items) => `[НОВОСТЬ] FLOP: в сети начались аудиты DA (${items}). У нашего DA лимит чтений общий на всех клиентов (#3220): пора решать с исправлением --trusted-proxy`,
+    daAuditFail: (n, total) => `[СБОЙ] FLOP: наш DA провалил аудитов: ${n}, всего ${total}`,
     wdRestart: (n, lag, dry) => `[ПЕРЕЗАПУСК] FLOP ${n}: нода перестала идти за сетью (${lag == null ? "высоты нет ни в логах, ни в RPC" : `отстала на ${lag} блоков`}), ${dry ? "тестовый режим, НЕ перезапускаю" : "перезапускаю контейнер"}`,
     wdDone: (n, ok, err) => (ok ? `[ПЕРЕЗАПУСК] FLOP ${n}: контейнер перезапущен, ждём, пока догонит сеть` : `[СБОЙ] FLOP ${n}: перезапуск не удался: ${err}`),
     wdExhausted: (n, k, h) => `[СБОЙ] FLOP ${n}: нода всё ещё стоит после ${k} автоперезапусков за ${h} ч, больше не перезапускаю, пока не восстановится. Нужен человек.`,
@@ -873,6 +877,40 @@ async function checkIssue(key) {
   save();
 }
 
+// DA audits: none had run on the chain as of 13 Dec 2026. Alert once when DaRegistry audit storage appears, and on
+// every new failure in our DA worker's own counter (read through the ingress container, the worker has no public port).
+const DA_AUDIT_KEYS = {
+  Audits: "0xd352f0c1a1f1535c2c957061a132340ca8a4734ee1bc5b755e94341e0b7d45c6",
+  AuditProfiles: "0xd352f0c1a1f1535c2c957061a132340c7bfbbe2207cef52df0758614862427e6",
+  PendingMissedAudits: "0xd352f0c1a1f1535c2c957061a132340c00a900c18eae5b29aba9cd876977b140",
+  TotalAuditsIssued: "0xd352f0c1a1f1535c2c957061a132340c77953633f6d8a93de5d54d0325cdbf96",
+  TotalAuditsPassed: "0xd352f0c1a1f1535c2c957061a132340cafe68c341e7a2a63d75f5a5329853b37",
+  TotalAuditsMissed: "0xd352f0c1a1f1535c2c957061a132340c2bc17059a479e0aa6965139044ebea7f",
+};
+const DA_INGRESS = env.DA_INGRESS || "flop-public-testnet-validator-da-ingress-1";
+async function checkDa() {
+  const node = NODES.find((n) => n.name === VAL_NODE);
+  if (!node) return;
+  if (!state.daAuditsSeen) {
+    const names = Object.keys(DA_AUDIT_KEYS);
+    const res = await rpcBatch(node.local, names.map((k) => ["state_getKeysPaged", [DA_AUDIT_KEYS[k], 1]]));
+    const found = names.filter((k, i) => res[i]?.length);
+    if (found.length) {
+      await send(`<b>${T.daAudits(found.join(", "))}</b>`);
+      state.daAuditsSeen = true;
+    }
+  }
+  try {
+    const m = execFileSync("docker", ["exec", DA_INGRESS, "curl", "-s", "-m", "5", "http://da-validator:7000/metrics"], { encoding: "utf8", timeout: 15000 });
+    const fail = Number(m.match(/^da_audits_total\{result="fail"\} (\d+)/m)?.[1]);
+    if (Number.isFinite(fail)) {
+      if (state.daAuditFail != null && fail > state.daAuditFail) await send(`<b>${T.daAuditFail(fail - state.daAuditFail, fail)}</b>`);
+      state.daAuditFail = fail;
+    }
+  } catch {}
+  save();
+}
+
 // Watchdog for nodes in WATCHDOG: see watchdog.mjs for the rules. Height comes from the node log, then from its RPC.
 let wdBusy = false;
 async function checkWatchdog() {
@@ -1251,5 +1289,6 @@ every(300_000, checkIssues);
 every(900_000, checkReleases);
 every(900_000, checkFriends);
 every(600_000, checkDisk);
+every(600_000, checkDa);
 every(600_000, checkDigest);
 poll();
