@@ -342,6 +342,18 @@ async function finalizedHash(url, height) {
   return rpc(url, "chain_getBlockHash", [height]);
 }
 
+// Our hash at a finalized height against the public node's. The public endpoint balances over several nodes,
+// one of which can lag behind, so a mismatch is asked again before it counts. Null when the public side has no answer.
+async function hashMatch(node, h, tries = 3, pauseMs = 10000) {
+  let a, b;
+  for (let i = 0; i < tries; i++) {
+    if (i) await new Promise((r) => setTimeout(r, pauseMs));
+    [a, b] = await Promise.all([finalizedHash(node.local, h), finalizedHash(node.reference, h).catch(() => null)]);
+    if (b && a === b) return { a, ok: true };
+  }
+  return b ? { a, ok: false } : null;
+}
+
 const SESSION_VALIDATORS = "0xcec5070d609dd3497f72bde07fc96ba088dcde934c658227ee1dfafcd6e16903";
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
@@ -737,9 +749,11 @@ async function digest() {
     if (s.local != null && s.public != null) {
       const h = Math.min(s.local, s.public) - 5;
       try {
-        const [a, b] = await Promise.all([finalizedHash(node.local, h), finalizedHash(node.reference, h)]);
-        tech.push(T.dHash(node.name, h, a === b), `<code>${a}</code>`);
-        if (a !== b) issues.push(T.dIssue.hash(node.name));
+        const r = await hashMatch(node, h);
+        if (r) {
+          tech.push(T.dHash(node.name, h, r.ok), `<code>${r.a}</code>`);
+          if (!r.ok) issues.push(T.dIssue.hash(node.name));
+        }
       } catch {}
     }
     try {
@@ -1114,8 +1128,8 @@ const SECTIONS = {
       if (s.local != null && s.public != null) {
         const h = Math.min(s.local, s.public) - 5;
         try {
-          const [a, b] = await Promise.all([finalizedHash(node.local, h), finalizedHash(node.reference, h)]);
-          lines.push(m.hash(h, a === b));
+          const r = await hashMatch(node, h, 2, 3000);
+          if (r) lines.push(m.hash(h, r.ok));
         } catch {}
       }
       out.push(lines.join("\n"));
