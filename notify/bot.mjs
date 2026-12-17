@@ -901,7 +901,10 @@ async function checkDa() {
     }
   }
   try {
-    const m = execFileSync("docker", ["exec", DA_INGRESS, "curl", "-s", "-m", "5", "http://da-validator:7000/metrics"], { encoding: "utf8", timeout: 15000 });
+    // After the #3622 helper the worker shares the ingress network namespace and listens on 127.0.0.1:7000.
+    const metrics = (url) => execFileSync("docker", ["exec", DA_INGRESS, "curl", "-sf", "-m", "5", url], { encoding: "utf8", timeout: 15000 });
+    let m;
+    try { m = metrics("http://127.0.0.1:7000/metrics"); } catch { m = metrics("http://da-validator:7000/metrics"); }
     const fail = Number(m.match(/^da_audits_total\{result="fail"\} (\d+)/m)?.[1]);
     if (Number.isFinite(fail)) {
       if (state.daAuditFail != null && fail > state.daAuditFail) await send(`<b>${T.daAuditFail(fail - state.daAuditFail, fail)}</b>`);
