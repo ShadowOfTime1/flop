@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import * as wd from "./watchdog.mjs";
 import { blake2b } from "./blake2b.mjs";
+import { twox128, twox64Concat } from "./xxhash.mjs";
 
 const DIR = process.env.FLOP_NOTIFY_DIR || new URL(".", import.meta.url).pathname;
 const ENV = join(DIR, ".env");
@@ -106,6 +107,7 @@ const TEXT = {
     dBlocks: (r) => `<b>${r.blocks}</b> of its blocks in the chain over 24 h: ${r.ratioPct}% of the fair share, the middle of the ranking has ${r.medianPct}%.`,
     dLost: (lost, all, net) => `Lost ${((100 * lost) / all).toFixed(1)}% of own blocks (${lost} of ${all}): other blocks took their place.${net == null ? "" : ` Across the network: ${net.toFixed(1)}%.`}`,
     dShare: (got, exp, h) => `Last ${h} h: ${got} blocks, about ${exp} expected.`,
+    dSeat: (seated, n, size) => (seated ? `Holds a block-producer seat this session (${n} seats of ${size}).` : `No block-producer seat this session (${n} seats of ${size} drawn per session), so no blocks are expected now.`),
     dFriends: "Friends' signatures in finality over 24 h",
     dFriend: (f, l, p) => `${f}: ${l} here, ${p} on the public node`,
     dNodes: "Nodes",
@@ -199,6 +201,7 @@ const TEXT = {
     dBlocks: (r) => `За сутки в цепи <b>${r.blocks}</b> его блоков: ${r.ratioPct}% от положенной доли, у середины рейтинга ${r.medianPct}%.`,
     dLost: (lost, all, net) => `Потеряно ${((100 * lost) / all).toFixed(1)}% своих блоков (${lost} из ${all}): их место заняли чужие.${net == null ? "" : ` По сети: ${net.toFixed(1)}%.`}`,
     dShare: (got, exp, h) => `За последние ${h} ч: ${got} блоков при ожидаемых ${exp}.`,
+    dSeat: (seated, n, size) => (seated ? `В этой сессии держит место производителя блоков (${n} мест из ${size}).` : `В этой сессии без места производителя (разыгрывается ${n} мест из ${size} на сессию), блоков сейчас не ждём.`),
     dFriends: "Подписи друзей в финализации за сутки",
     dFriend: (f, l, p) => `${f}: у нас ${l}, на публичной ноде ${p}`,
     dNodes: "Ноды",
@@ -383,6 +386,29 @@ async function activeSet(node) {
   }
 }
 
+// Block-producer seats (pallet ProducerCommittee, node v0.1.790+): BABE authors only the seats drawn for the session.
+// { n, seated } from Babe.Authorities and our BABE key (the first key in Session.NextKeys), or null when unreadable.
+const BABE_AUTHORITIES = "0x" + twox128("Babe") + twox128("Authorities");
+let ourBabe = null;
+async function producerSeat(node) {
+  try {
+    if (!ourBabe) {
+      const k = "0x" + twox128("Session") + twox128("NextKeys") + twox64Concat(Buffer.from(ss58Key(VAL_ADDR), "hex"));
+      const v = await rpc(node.local, "state_getStorage", [k]);
+      if (!v || v.length < 66) return null;
+      ourBabe = v.slice(2, 66);
+    }
+    const b = Buffer.from((await rpc(node.local, "state_getStorage", [BABE_AUTHORITIES])).slice(2), "hex");
+    const m = b[0] & 3, off = m === 0 ? 1 : 2;
+    const n = m === 0 ? b[0] >> 2 : b.readUInt16LE(0) >> 2;
+    let seated = false;
+    for (let i = 0, o = off; i < n; i++, o += 40) if (b.subarray(o, o + 32).toString("hex") === ourBabe) seated = true;
+    return { n, seated };
+  } catch {
+    return null;
+  }
+}
+
 function blocksSince(node, since) {
   try {
     const out = execFileSync("sh", ["-c", 'docker logs --since "$2" "$1" 2>&1 | grep -c "Pre-sealed block" || true', "sh", node.container, since], { encoding: "utf8" });
@@ -402,6 +428,8 @@ async function validatorSection(node, issues) {
   const lost = day.filter((x) => !x.ok).length;
   if (day.length) out.push(T.dLost(lost, day.length, netLostPct(24)));
   if (state.valShare) out.push(T.dShare(state.valShare.got, state.valShare.expected, state.valShare.hours));
+  const seat = set?.active ? await producerSeat(node) : null;
+  if (seat && set.size && seat.n < set.size) out.push(T.dSeat(seat.seated, seat.n, set.size));
   if (set?.active === false) issues.push(T.dIssue.inactive);
   if (state.valSilent) issues.push(T.dIssue.silent);
   if (state.valLow) issues.push(T.dIssue.low);
@@ -419,15 +447,21 @@ async function checkValidator() {
   if (state.valActive != null && set.active !== state.valActive) await send(`<b>${set.active ? T.valIn(node.name) : T.valOut(node.name)}</b>`);
   state.valActive = set.active;
   if (set.active) {
-    const min = Math.max(30, Math.ceil(((set.size || 60) * 20) / 60));
-    const n = blocksSince(node, `${min}m`);
+    // Silence counts only while we hold a producer seat: about 20 expected turns among the seats, at least 15 min.
+    const seat = await producerSeat(node);
+    const seats = seat?.n || set.size || 60;
+    if (seat && !seat.seated) (state.valSeatT = null), (state.valSilent = false);
+    else state.valSeatT ??= Date.now();
+    const min = Math.max(15, Math.ceil((seats * 20) / 60));
+    const seated = state.valSeatT != null && Date.now() - state.valSeatT >= min * 60_000;
+    const n = seated ? blocksSince(node, `${min}m`) : null;
     if (n != null) {
       const silent = n === 0;
       if (silent && !state.valSilent) await send(`<b>${T.noBlocks(node.name, min)}</b>`);
       else if (!silent && state.valSilent) await send(`<b>${T.blocksOk(node.name)}</b>`);
       state.valSilent = silent;
     }
-    await checkShare(node, set.size);
+    await checkShare(node, set.size, seat);
     await recordBalance(node).catch((e) => console.error("balance:", e.message));
     await checkCanonical(node);
   } else state.valSamples = [];
@@ -601,7 +635,7 @@ function netLostPct(hours) {
 // using the active set size of each 5-minute interval.
 // Alerts below half of the expected count, clears at 80%, so one slow hour does not flap.
 const SHARE_WINDOW = 6 * 3600_000;
-async function checkShare(node, size) {
+async function checkShare(node, size, seat) {
   if (!size) return;
   let h;
   try {
@@ -611,15 +645,18 @@ async function checkShare(node, size) {
   }
   const now = Date.now();
   state.valSamples = (state.valSamples || []).filter((x) => now - x.t <= SHARE_WINDOW);
-  state.valSamples.push({ t: now, h, size });
+  // Each sample keeps how many authors BABE had and whether we were one of them.
+  state.valSamples.push({ t: now, h, size: seat?.n || size, seated: seat ? seat.seated : true });
   const first = state.valSamples[0];
   if (now - first.t < SHARE_WINDOW - 600_000) return;
-  const got = blocksSince(node, new Date(first.t).toISOString());
+  // Count from our own block records: docker keeps only ~3 h of this node's log, less than the window.
+  const own = [...(state.valCanon || []), ...(state.valPending || [])];
+  const got = own.length ? own.filter((x) => x.t >= first.t).length : blocksSince(node, new Date(first.t).toISOString());
   // Each interval counts with the set size seen at its end, so a growing set lowers the expectation as it grows.
   let exp = 0;
   for (let i = 1; i < state.valSamples.length; i++) {
     const a = state.valSamples[i - 1], b = state.valSamples[i];
-    exp += (b.h - a.h) / (b.size || size);
+    if (b.seated !== false) exp += (b.h - a.h) / (b.size || size);
   }
   const expected = Math.round(exp);
   if (got == null || expected < 20) return;
@@ -1205,6 +1242,9 @@ const SECTIONS = {
     const d = win(24), s = win(6);
     const out = [m.blocksDay(d.length, d.filter((x) => !x.ok).length, netLostPct(24)), m.blocks6(s.length, s.filter((x) => !x.ok).length, netLostPct(6))];
     if (state.valShare) out.push(T.dShare(state.valShare.got, state.valShare.expected, state.valShare.hours));
+    const vn = NODES.find((n) => n.name === VAL_NODE);
+    const [vs, seat] = vn ? await Promise.all([activeSet(vn), producerSeat(vn)]) : [];
+    if (seat && vs?.size && seat.n < vs.size) out.push(T.dSeat(seat.seated, seat.n, vs.size));
     const lastT = Math.max(0, ...(state.valPending || []).map((x) => x.t), ...c.map((x) => x.t));
     if (lastT) out.push(m.lastBlock(Math.round((now - lastT) / 60_000)));
     const days = Object.entries(state.valDaily || {}).sort().slice(-7);
