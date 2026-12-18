@@ -25,10 +25,15 @@ export function decide(w, obs, now, cfg = DEFAULTS) {
   if (!obs.running || now - obs.startedAt < cfg.graceMs || obs.ref == null) {
     w.streak = 0;
     w.prevLag = null;
+    w.prevBest = null;
     return "none";
   }
   const lag = obs.local == null ? NO_TIP : obs.ref - obs.local;
-  const catchingUp = w.prevLag != null && lag < w.prevLag - 5;
+  // A syncing node (after a restore or a long outage) moves its finalized head in session-sized jumps minutes apart,
+  // while its best head keeps importing. Either moving forward means it is catching up, not stuck.
+  const importing = w.prevBest != null && obs.best != null && obs.best > w.prevBest + 5;
+  const catchingUp = (w.prevLag != null && lag < w.prevLag - 5) || importing;
+  w.prevBest = obs.best ?? null;
   const stuck = lag >= cfg.lagMin && !catchingUp;
   w.prevLag = lag;
   w.lag = lag === NO_TIP ? null : lag;
@@ -49,19 +54,22 @@ export function decide(w, obs, now, cfg = DEFAULTS) {
   w.restarts.push(now);
   w.streak = 0;
   w.prevLag = null;
+  w.prevBest = null;
   return "restart";
 }
 
 const sh = (cmd, args, ms = 30_000) => run("sh", ["-c", cmd, "sh", ...args], { encoding: "utf8", timeout: ms, maxBuffer: 64 << 20 });
 
-// Latest finalized height from the node's own log line ("Idle"/"Syncing ... finalized #N"), so it works with a hung RPC.
-export async function logFinalized(container, since = "90s") {
+// Latest best and finalized heights from the node's own log line ("Idle"/"Syncing ... best: #N ... finalized #M"),
+// so it works with a hung RPC.
+export async function logHeights(container, since = "90s") {
   try {
     const { stdout } = await sh('docker logs --since "$2" "$1" 2>&1 | grep -E "best: #[0-9]+.*finalized #[0-9]+" | tail -1', [container, since]);
-    const m = stdout.match(/finalized #(\d+)/);
-    return m ? Number(m[1]) : null;
+    const b = stdout.match(/best: #(\d+)/);
+    const f = stdout.match(/finalized #(\d+)/);
+    return { best: b ? Number(b[1]) : null, finalized: f ? Number(f[1]) : null };
   } catch {
-    return null;
+    return { best: null, finalized: null };
   }
 }
 

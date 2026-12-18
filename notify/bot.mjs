@@ -924,11 +924,12 @@ async function checkWatchdog() {
     for (const node of NODES.filter((n) => WATCHDOG.includes(n.name))) {
       const w = (state.watchdog[node.name] ??= {});
       const info = await wd.containerInfo(node.container);
-      let local = await wd.logFinalized(node.container);
+      const seen = await wd.logHeights(node.container);
+      let local = seen.finalized;
       if (local == null) local = await finalizedHeight(node.local).catch(() => null);
       const ref = await finalizedHeight(node.reference).catch(() => null);
       const now = Date.now();
-      const action = wd.decide(w, { ...info, local, ref }, now);
+      const action = wd.decide(w, { ...info, local, ref, best: seen.best }, now);
       save();
       if (action === "exhausted") await send(`<b>${T.wdExhausted(node.name, w.restarts.length, wd.DEFAULTS.windowMs / 3600_000)}</b>`);
       if (action !== "restart") continue;
