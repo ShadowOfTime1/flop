@@ -653,13 +653,18 @@ async function checkShare(node, size, seat) {
   const own = [...(state.valCanon || []), ...(state.valPending || [])];
   const got = own.length ? own.filter((x) => x.t >= first.t).length : blocksSince(node, new Date(first.t).toISOString());
   // Each interval counts with the set size seen at its end, so a growing set lowers the expectation as it grows.
-  let exp = 0;
+  // An interval counts only when we held the seat at both ends: the seat can start mid-interval,
+  // and judging the first minutes of a seat against a full interval raised a false alert.
+  let exp = 0, seatedMs = 0;
   for (let i = 1; i < state.valSamples.length; i++) {
     const a = state.valSamples[i - 1], b = state.valSamples[i];
-    if (b.seated !== false) exp += (b.h - a.h) / (b.size || size);
+    if (a.seated !== false && b.seated !== false) {
+      exp += (b.h - a.h) / (b.size || size);
+      seatedMs += b.t - a.t;
+    }
   }
   const expected = Math.round(exp);
-  if (got == null || expected < 20) return;
+  if (got == null || expected < 20 || seatedMs < 30 * 60_000) return;
   state.valShare = { got, expected, hours: Math.round((now - first.t) / 3600_000) };
   const low = state.valLow ? got < expected * 0.8 : got < expected * 0.5;
   if (low && !state.valLow) await send(`<b>${T.lowShare(node.name)}</b>\n${T.share(got, expected, state.valShare.hours)}`);
