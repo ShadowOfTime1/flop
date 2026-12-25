@@ -25,6 +25,8 @@ let CHAT = env.TG_CHAT_ID || "";
 const ISSUES = (env.ISSUES || env.ISSUE || "").split(",").map((x) => x.trim()).filter(Boolean);
 const DISK_PATHS = (env.DISK_PATHS || "/").split(",").map((x) => x.trim()).filter(Boolean);
 const DISK_MIN_FREE_PCT = Number(env.DISK_MIN_FREE_PCT || 15);
+const MEM_MAX_RSS_GB = Number(env.MEM_MAX_RSS_GB || 32);
+const MEM_MIN_AVAIL_GB = Number(env.MEM_MIN_AVAIL_GB || 12);
 const JOIN_STATUS = env.JOIN_STATUS || "";
 const DIGEST_HOURS = Number(env.DIGEST_HOURS || 0);
 const DIGEST_AT = env.DIGEST_AT || ""; // "HH:MM" UTC, daily; replaces DIGEST_HOURS
@@ -77,6 +79,9 @@ const TEXT = {
     disk: (p, free, total) => `disk ${p}: ${free} GB free of ${total} GB`,
     diskLow: "[DISK] free space is low",
     diskOk: "[OK] disk space is fine again",
+    mem: (n, rss, avail) => `${n}: node process ${rss} GB, RAM available ${avail} GB`,
+    memHigh: "[MEMORY] node memory is high",
+    memOk: "[OK] node memory is back to normal",
     digest: "Daily digest",
     valOut: (n) => `[DOWN] FLOP ${n}: validator dropped out of the active set`,
     valIn: (n) => `[OK] FLOP ${n}: validator is in the active set`,
@@ -171,6 +176,9 @@ const TEXT = {
     disk: (p, free, total) => `диск ${p}: свободно ${free} из ${total} ГБ`,
     diskLow: "[ДИСК] мало свободного места",
     diskOk: "[OK] места на диске снова достаточно",
+    mem: (n, rss, avail) => `${n}: процесс ноды ${rss} ГБ, свободно RAM ${avail} ГБ`,
+    memHigh: "[ПАМЯТЬ] нода занимает много памяти",
+    memOk: "[OK] память ноды снова в норме",
     digest: "Ежедневная сводка",
     valOut: (n) => `[СБОЙ] FLOP ${n}: валидатор выпал из активного набора`,
     valIn: (n) => `[OK] FLOP ${n}: валидатор в активном наборе`,
@@ -333,6 +341,38 @@ async function checkDisk() {
   if (low.length && !state.diskAlert) await send(`<b>${T.diskLow}</b>\n${text}`);
   else if (!low.length && state.diskAlert) await send(`<b>${T.diskOk}</b>\n${text}`);
   state.diskAlert = low.length > 0;
+  save();
+}
+
+const gb = (kb) => Math.round(kb / 1048576);
+const meminfo = (file, key) => Number(readFileSync(file, "utf8").match(new RegExp(`^${key}:\\s+(\\d+)`, "m"))?.[1]);
+
+function memory() {
+  const avail = gb(meminfo("/proc/meminfo", "MemAvailable"));
+  return NODES.map((node) => {
+    try {
+      const pid = execFileSync("docker", ["inspect", "-f", "{{.State.Pid}}", node.container], { encoding: "utf8" }).trim();
+      return { name: node.name, rss: gb(meminfo(`/proc/${pid}/status`, "VmRSS")), avail };
+    } catch {
+      return null;
+    }
+  }).filter((m) => m && Number.isFinite(m.rss));
+}
+
+// The node grows under heavy DA state queries (#2399); a restart has to happen before RAM runs out.
+async function checkMemory() {
+  const mem = memory();
+  if (!mem.length) return;
+  const high = mem.some((m) => m.rss >= MEM_MAX_RSS_GB || m.avail < MEM_MIN_AVAIL_GB);
+  const calm = mem.every((m) => m.rss < MEM_MAX_RSS_GB - 4 && m.avail >= MEM_MIN_AVAIL_GB + 4);
+  const text = mem.map((m) => T.mem(m.name, m.rss, m.avail)).join("\n");
+  if (high && !state.memAlert) {
+    await send(`<b>${T.memHigh}</b>\n${text}`);
+    state.memAlert = true;
+  } else if (calm && state.memAlert) {
+    await send(`<b>${T.memOk}</b>\n${text}`);
+    state.memAlert = false;
+  } else return;
   save();
 }
 
@@ -1041,7 +1081,7 @@ const MENU = {
     yes: "yes", no: "no", unknown: "could not read",
     allOk: "No open alerts.",
     openAlerts: "Open alerts:",
-    alert: { silent: "no blocks prepared for a while", low: "block share far below expected", lost: "own blocks lost far more often than the network", disk: "low disk space", node: (n, p) => `${n}: ${p}` },
+    alert: { silent: "no blocks prepared for a while", low: "block share far below expected", lost: "own blocks lost far more often than the network", disk: "low disk space", mem: "node memory is high", node: (n, p) => `${n}: ${p}` },
     active: (a) => `Validator in the active set: ${a}`,
     committee: (c) => `In the finality committee this session: ${c}`,
     session: (n, left) => `Aleph session ${n}, ${left} blocks to the next one`,
@@ -1065,7 +1105,7 @@ const MENU = {
     help:
       "Sections:\nStatus: nodes and open alerts.\nValidator: active set, rank by blocks, finality committee.\nSync: heights, lag, peers, hash cross-check.\n" +
       "Versions: what runs and the newest published images.\nBlocks: own blocks and losses against the network.\nRewards: account balance and its change.\nDisk: free space.\n\n" +
-      "Alerts come by themselves: node down or behind, validator out of the set or silent, losses beyond chance, low disk, new releases and replies in our issues. Daily digest once a day; /digest on demand.",
+      "Alerts come by themselves: node down or behind, validator out of the set or silent, losses beyond chance, low disk, high node memory, new releases and replies in our issues. Daily digest once a day; /digest on demand.",
   },
   ru: {
     btn: { status: "🩺 Статус", validator: "🛡 Валидатор", sync: "⛓ Синхронизация", versions: "🏷 Версии", blocks: "🧊 Блоки", rewards: "🪙 Награды", disk: "🗄 Диск", help: "🧭 Помощь", lang: "🔤 Русский → English" },
@@ -1074,7 +1114,7 @@ const MENU = {
     yes: "да", no: "нет", unknown: "не удалось прочитать",
     allOk: "Открытых тревог нет.",
     openAlerts: "Открытые тревоги:",
-    alert: { silent: "давно нет своих блоков", low: "доля блоков заметно ниже положенной", lost: "свои блоки теряются заметно чаще, чем по сети", disk: "мало места на диске", node: (n, p) => `${n}: ${p}` },
+    alert: { silent: "давно нет своих блоков", low: "доля блоков заметно ниже положенной", lost: "свои блоки теряются заметно чаще, чем по сети", disk: "мало места на диске", mem: "нода занимает много памяти", node: (n, p) => `${n}: ${p}` },
     active: (a) => `Валидатор в активном наборе: ${a}`,
     committee: (c) => `В комитете финализации в этой сессии: ${c}`,
     session: (n, left) => `Сессия Aleph ${n}, до следующей ${left} блоков`,
@@ -1098,7 +1138,7 @@ const MENU = {
     help:
       "Разделы:\nСтатус: ноды и открытые тревоги.\nВалидатор: активный набор, место по блокам, комитет финализации.\nСинхронизация: высоты, отставание, пиры, сверка хеша.\n" +
       "Версии: что запущено и новейшие опубликованные образы.\nБлоки: свои блоки и потери в сравнении с сетью.\nНаграды: баланс аккаунта и его изменение.\nДиск: свободное место.\n\n" +
-      "Тревоги приходят сами: нода упала или отстала, валидатор вышел из набора или молчит, потери выше случайных, мало места, новые релизы и ответы в наших issue. Сводка раз в сутки, /digest по запросу.",
+      "Тревоги приходят сами: нода упала или отстала, валидатор вышел из набора или молчит, потери выше случайных, мало места, много памяти у ноды, новые релизы и ответы в наших issue. Сводка раз в сутки, /digest по запросу.",
   },
 };
 const MT = () => MENU[state.lang || env.BOT_LANG] || MENU.en;
@@ -1161,6 +1201,7 @@ function openAlerts() {
   if (state.valLow) out.push(m.alert.low);
   if (state.valLostHigh) out.push(m.alert.lost);
   if (state.diskAlert) out.push(m.alert.disk);
+  if (state.memAlert) out.push(m.alert.mem);
   return out;
 }
 
@@ -1338,6 +1379,7 @@ every(300_000, checkIssues);
 every(900_000, checkReleases);
 every(900_000, checkFriends);
 every(600_000, checkDisk);
+every(60_000, checkMemory);
 every(600_000, checkDa);
 every(600_000, checkDigest);
 poll();
