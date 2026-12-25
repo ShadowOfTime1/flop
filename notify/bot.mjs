@@ -359,20 +359,25 @@ function memory() {
   }).filter((m) => m && Number.isFinite(m.rss));
 }
 
-// The node grows under heavy DA state queries (#2399); a restart has to happen before RAM runs out.
+// Heavy DA state queries (#2399) swing the node by 10-15 GB every few minutes, so a peak alone means nothing.
+// Alert when even the lowest point of the last 10 minutes is high, or when RAM is really running out.
+const MEM_WINDOW = 10;
+const memSamples = [];
+
 async function checkMemory() {
   const mem = memory();
   if (!mem.length) return;
-  const high = mem.some((m) => m.rss >= MEM_MAX_RSS_GB || m.avail < MEM_MIN_AVAIL_GB);
-  const calm = mem.every((m) => m.rss < MEM_MAX_RSS_GB - 4 && m.avail >= MEM_MIN_AVAIL_GB + 4);
+  memSamples.push({ rss: Math.max(...mem.map((m) => m.rss)), avail: mem[0].avail });
+  if (memSamples.length > MEM_WINDOW) memSamples.shift();
+  const full = memSamples.length === MEM_WINDOW;
+  const floor = Math.min(...memSamples.map((m) => m.rss));
+  const lowest = Math.min(...memSamples.map((m) => m.avail));
+  const high = mem[0].avail < MEM_MIN_AVAIL_GB || (full && floor >= MEM_MAX_RSS_GB);
+  const calm = full && floor < MEM_MAX_RSS_GB - 4 && lowest >= MEM_MIN_AVAIL_GB + 4;
+  if (high === !!state.memAlert || (!high && !calm)) return;
   const text = mem.map((m) => T.mem(m.name, m.rss, m.avail)).join("\n");
-  if (high && !state.memAlert) {
-    await send(`<b>${T.memHigh}</b>\n${text}`);
-    state.memAlert = true;
-  } else if (calm && state.memAlert) {
-    await send(`<b>${T.memOk}</b>\n${text}`);
-    state.memAlert = false;
-  } else return;
+  await send(`<b>${high ? T.memHigh : T.memOk}</b>\n${text}`);
+  state.memAlert = high;
   save();
 }
 
