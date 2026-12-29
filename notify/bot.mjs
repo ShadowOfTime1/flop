@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync, existsSync, statfsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import * as wd from "./watchdog.mjs";
+import * as cr from "./crash.mjs";
 import { blake2b } from "./blake2b.mjs";
 import { twox128, twox64Concat } from "./xxhash.mjs";
 
@@ -82,6 +83,9 @@ const TEXT = {
     mem: (n, rss, avail) => `${n}: node process ${rss} GB, RAM available ${avail} GB`,
     memHigh: "[MEMORY] node memory is high",
     memOk: "[OK] node memory is back to normal",
+    crashTitle: (n, k) => `[RESTART] FLOP ${n}: node went down and Docker brought it back${k > 1 ? `, ${k} times` : ""}`,
+    crashLate: (n, min) => `[DOWN] FLOP ${n}: node restarted after a crash and is not in sync after ${min} min`,
+    crashLine: (at, ram, seat, min) => `${at} UTC: ${ram == null ? "RAM before it unknown" : ram.low ? `probably out of memory (${ram.gb} GB RAM left)` : `${ram.gb} GB RAM was free, so memory is not the likely cause`}; ${seat == null ? "committee unknown" : seat ? "<b>on the finality committee</b>" : "not on the committee"}${min == null ? "" : `; in sync after ${min} min`}`,
     digest: "Daily digest",
     valOut: (n) => `[DOWN] FLOP ${n}: validator dropped out of the active set`,
     valIn: (n) => `[OK] FLOP ${n}: validator is in the active set`,
@@ -179,6 +183,9 @@ const TEXT = {
     mem: (n, rss, avail) => `${n}: процесс ноды ${rss} ГБ, свободно RAM ${avail} ГБ`,
     memHigh: "[ПАМЯТЬ] нода занимает много памяти",
     memOk: "[OK] память ноды снова в норме",
+    crashTitle: (n, k) => `[ПЕРЕЗАПУСК] FLOP ${n}: нода упала, Docker её поднял${k > 1 ? `, таких случаев: ${k}` : ""}`,
+    crashLate: (n, min) => `[СБОЙ] FLOP ${n}: нода перезапустилась после падения и за ${min} мин не догнала сеть`,
+    crashLine: (at, ram, seat, min) => `${at} UTC: ${ram == null ? "память перед падением неизвестна" : ram.low ? `похоже, кончилась память (оставалось ${ram.gb} ГБ)` : `свободно было ${ram.gb} ГБ, на нехватку памяти не похоже`}; ${seat == null ? "комитет неизвестен" : seat ? "<b>была в комитете</b>" : "вне комитета"}${min == null ? "" : `; догнала сеть за ${min} мин`}`,
     digest: "Ежедневная сводка",
     valOut: (n) => `[СБОЙ] FLOP ${n}: валидатор выпал из активного набора`,
     valIn: (n) => `[OK] FLOP ${n}: валидатор в активном наборе`,
@@ -378,6 +385,54 @@ async function checkMemory() {
   const text = mem.map((m) => T.mem(m.name, m.rss, m.avail)).join("\n");
   await send(`<b>${high ? T.memHigh : T.memOk}</b>\n${text}`);
   state.memAlert = high;
+  save();
+}
+
+// Whether the node was on the finality committee just before it died, from its own log. Null when the log does not say.
+async function seatBefore(container, at) {
+  const lines = await wd.logLines(container, at - 30 * 60_000, at, /not in committee for session|starting AlephBFT session/);
+  const last = lines.at(-1);
+  return last ? last.includes("starting AlephBFT") : null;
+}
+
+// A crash is followed by an automatic Docker restart within seconds, so nothing else here would notice it.
+async function checkCrashes() {
+  state.crash ??= {};
+  for (const node of NODES) {
+    const c = (state.crash[node.name] ??= { list: [] });
+    let now;
+    try {
+      const [startedAt, restarts] = execFileSync("docker", ["inspect", "-f", "{{.State.StartedAt}} {{.RestartCount}}", node.container], { encoding: "utf8" }).trim().split(" ");
+      now = { startedAt: Date.parse(startedAt), restarts: Number(restarts) };
+    } catch {
+      continue;
+    }
+    if (cr.crashed(c.last, now)) {
+      const low = memSamples.length ? Math.min(...memSamples.map((m) => m.avail)) : null;
+      c.list.push({
+        at: now.startedAt,
+        ram: low == null ? null : { gb: low, low: low <= cr.DEFAULTS.lowRamGb },
+        seat: await seatBefore(node.container, now.startedAt).catch(() => null),
+      });
+    }
+    c.last = now;
+    const open = c.list.filter((x) => !x.backAt);
+    if (open.length) {
+      const s = await nodeStatus(node);
+      if (s.lag != null && !s.syncing && s.lag <= cr.DEFAULTS.syncLag) for (const x of open) x.backAt = Date.now();
+    }
+    const { late, group } = cr.due(c.list, c.sentAt, Date.now());
+    const line = (x) => T.crashLine(new Date(x.at).toISOString().slice(11, 16), x.ram, x.seat, x.backAt ? Math.max(1, Math.round((x.backAt - x.at) / 60_000)) : null);
+    if (late.length) {
+      await send(`<b>${T.crashLate(node.name, Math.round((Date.now() - late[0].at) / 60_000))}</b>\n${late.map(line).join("\n")}`);
+      for (const x of late) x.late = true;
+    }
+    if (group.length) {
+      await send(`<b>${T.crashTitle(node.name, group.length)}</b>\n${group.map(line).join("\n")}`);
+      c.list = c.list.filter((x) => !group.includes(x));
+      c.sentAt = Date.now();
+    }
+  }
   save();
 }
 
@@ -1385,6 +1440,7 @@ every(900_000, checkReleases);
 every(900_000, checkFriends);
 every(600_000, checkDisk);
 every(60_000, checkMemory);
+every(60_000, checkCrashes);
 every(600_000, checkDa);
 every(600_000, checkDigest);
 poll();

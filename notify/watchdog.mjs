@@ -1,8 +1,9 @@
 // Restarts a node container that stopped following the chain while the network keeps finalizing.
 // decide() is pure so the rules can be tested; the rest are the actions it leads to.
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -109,4 +110,15 @@ export async function collectEvidence(dir, phase, container, pid, note) {
 // Same container, same config: only a stop with a 60 s grace for a clean database shutdown, then a start.
 export async function restartContainer(container) {
   await run("docker", ["restart", "-t", "60", container], { timeout: 180_000 });
+}
+
+// Log lines of a container between two times that match a pattern. The node writes a lot, so it is filtered as it streams.
+export function logLines(container, from, to, pattern) {
+  return new Promise((resolve, reject) => {
+    const p = spawn("docker", ["logs", "--since", new Date(from).toISOString(), "--until", new Date(to).toISOString(), container], { timeout: 30_000 });
+    const found = [];
+    for (const stream of [p.stdout, p.stderr]) createInterface({ input: stream }).on("line", (l) => pattern.test(l) && found.push(l));
+    p.on("error", reject);
+    p.on("close", () => resolve(found));
+  });
 }
