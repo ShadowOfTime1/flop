@@ -29,7 +29,9 @@ const DISK_MIN_FREE_PCT = Number(env.DISK_MIN_FREE_PCT || 15);
 const MEM_MAX_RSS_GB = Number(env.MEM_MAX_RSS_GB || 32);
 const MEM_MIN_AVAIL_GB = Number(env.MEM_MIN_AVAIL_GB || 12);
 // While a known leak keeps crashing the node: no memory alerts, one crash report every N hours instead. 0 brings the alerts back.
+// After a full day without crashes and with normal memory the bot brings them back by itself.
 const CRASH_REPORT_HOURS = Number(env.CRASH_REPORT_HOURS || 0);
+const reportHours = () => (state.memCalm?.done ? 0 : CRASH_REPORT_HOURS);
 const JOIN_STATUS = env.JOIN_STATUS || "";
 const DIGEST_HOURS = Number(env.DIGEST_HOURS || 0);
 const DIGEST_AT = env.DIGEST_AT || ""; // "HH:MM" UTC, daily; replaces DIGEST_HOURS
@@ -85,6 +87,7 @@ const TEXT = {
     mem: (n, rss, avail) => `${n}: node process ${rss} GB, RAM available ${avail} GB`,
     memHigh: "[MEMORY] node memory is high",
     memOk: "[OK] node memory is back to normal",
+    memBack: "[OK] a full day without crashes and with normal node memory: memory alerts are on again",
     crashTitle: (n, k) => `[RESTART] FLOP ${n}: node went down and Docker brought it back${k > 1 ? `, ${k} times` : ""}`,
     crashLate: (n, min) => `[DOWN] FLOP ${n}: node restarted after a crash and is not in sync after ${min} min`,
     crashLine: (at, ram, seat, min) => `${at} UTC: ${ram == null ? "RAM before it unknown" : ram.low ? `probably out of memory (${ram.gb} GB RAM left)` : `${ram.gb} GB RAM was free, so memory is not the likely cause`}; ${seat == null ? "committee unknown" : seat ? "<b>on the finality committee</b>" : "not on the committee"}${min == null ? "" : `; in sync after ${min} min`}`,
@@ -191,6 +194,7 @@ const TEXT = {
     mem: (n, rss, avail) => `${n}: процесс ноды ${rss} ГБ, свободно RAM ${avail} ГБ`,
     memHigh: "[ПАМЯТЬ] нода занимает много памяти",
     memOk: "[OK] память ноды снова в норме",
+    memBack: "[OK] сутки без падений, память ноды в норме: сигналы о памяти снова включены",
     crashTitle: (n, k) => `[ПЕРЕЗАПУСК] FLOP ${n}: нода упала, Docker её поднял${k > 1 ? `, таких случаев: ${k}` : ""}`,
     crashLate: (n, min) => `[СБОЙ] FLOP ${n}: нода перезапустилась после падения и за ${min} мин не догнала сеть`,
     crashLine: (at, ram, seat, min) => `${at} UTC: ${ram == null ? "память перед падением неизвестна" : ram.low ? `похоже, кончилась память (оставалось ${ram.gb} ГБ)` : `свободно было ${ram.gb} ГБ, на нехватку памяти не похоже`}; ${seat == null ? "комитет неизвестен" : seat ? "<b>была в комитете</b>" : "вне комитета"}${min == null ? "" : `; догнала сеть за ${min} мин`}`,
@@ -390,14 +394,18 @@ async function checkMemory() {
   if (!mem.length) return;
   memSamples.push({ rss: Math.max(...mem.map((m) => m.rss)), avail: mem[0].avail });
   if (memSamples.length > MEM_WINDOW) memSamples.shift();
-  if (CRASH_REPORT_HOURS) {
-    state.memAlert = false; // samples are still needed to tell why the node died
-    return;
-  }
   const full = memSamples.length === MEM_WINDOW;
   const floor = Math.min(...memSamples.map((m) => m.rss));
   const lowest = Math.min(...memSamples.map((m) => m.avail));
   const high = mem[0].avail < MEM_MIN_AVAIL_GB || (full && floor >= MEM_MAX_RSS_GB);
+  if (reportHours()) {
+    state.memAlert = false; // samples are still needed to tell why the node died
+    const since = cr.calmFrom(state.memCalm?.since, high, state.crash?.[VAL_NODE]?.hist?.at(-1), Date.now());
+    state.memCalm = { since };
+    if (since && Date.now() - since >= 86400_000 && (await send(`<b>${T.memBack}</b>`))?.ok) state.memCalm.done = true;
+    save();
+    return;
+  }
   const calm = full && floor < MEM_MAX_RSS_GB - 4 && lowest >= MEM_MIN_AVAIL_GB + 4;
   if (high === !!state.memAlert || (!high && !calm)) return;
   const text = mem.map((m) => T.mem(m.name, m.rss, m.avail)).join("\n");
@@ -463,7 +471,7 @@ async function checkCrashes() {
       await send(`<b>${T.crashLate(node.name, Math.round((Date.now() - late[0].at) / 60_000))}</b>\n${late.map(line).join("\n")}`);
       for (const x of late) x.late = true;
     }
-    if (CRASH_REPORT_HOURS && node.name === VAL_NODE) {
+    if (reportHours() && node.name === VAL_NODE) {
       await crashReport(node, c, hhmm);
       continue;
     }

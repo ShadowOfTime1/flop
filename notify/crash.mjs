@@ -44,3 +44,6 @@ export function stats(list, hist, now) {
     day: hist.filter((t) => now - t < 86400_000).length,
   };
 }
+
+// Start of the current calm stretch, or null while memory is high or the node has just crashed.
+export const calmFrom = (since, high, lastCrash, now) => (high ? null : Math.max(since ?? now, lastCrash || 0));
