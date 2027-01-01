@@ -28,6 +28,8 @@ const DISK_PATHS = (env.DISK_PATHS || "/").split(",").map((x) => x.trim()).filte
 const DISK_MIN_FREE_PCT = Number(env.DISK_MIN_FREE_PCT || 15);
 const MEM_MAX_RSS_GB = Number(env.MEM_MAX_RSS_GB || 32);
 const MEM_MIN_AVAIL_GB = Number(env.MEM_MIN_AVAIL_GB || 12);
+// While a known leak keeps crashing the node: no memory alerts, one crash report every N hours instead. 0 brings the alerts back.
+const CRASH_REPORT_HOURS = Number(env.CRASH_REPORT_HOURS || 0);
 const JOIN_STATUS = env.JOIN_STATUS || "";
 const DIGEST_HOURS = Number(env.DIGEST_HOURS || 0);
 const DIGEST_AT = env.DIGEST_AT || ""; // "HH:MM" UTC, daily; replaces DIGEST_HOURS
@@ -86,6 +88,12 @@ const TEXT = {
     crashTitle: (n, k) => `[RESTART] FLOP ${n}: node went down and Docker brought it back${k > 1 ? `, ${k} times` : ""}`,
     crashLate: (n, min) => `[DOWN] FLOP ${n}: node restarted after a crash and is not in sync after ${min} min`,
     crashLine: (at, ram, seat, min) => `${at} UTC: ${ram == null ? "RAM before it unknown" : ram.low ? `probably out of memory (${ram.gb} GB RAM left)` : `${ram.gb} GB RAM was free, so memory is not the likely cause`}; ${seat == null ? "committee unknown" : seat ? "<b>on the finality committee</b>" : "not on the committee"}${min == null ? "" : `; in sync after ${min} min`}`,
+    statTitle: (n, from, to, k) => `[STATS] FLOP ${n}, ${from} to ${to} UTC: ${k ? `crashes: ${k}` : "no crashes"}`,
+    statCause: (oom, n) => `Cause: ${oom === n ? "out of memory every time" : `out of memory: ${oom}, other or unknown: ${n - oom}`}`,
+    statSeat: (times, unknown) => `On the finality committee: ${times.length ? `<b>${times.length}</b> (${times.join(", ")})` : "none"}${unknown ? `, unknown: ${unknown}` : ""}`,
+    statBack: (min) => `Docker restarted it, back in sync within ${min} min`,
+    statDay: (k) => `Last 24 hours: ${k}`,
+    statNow: (ok, rss, avail) => `Now: ${ok ? "in sync" : "<b>not in sync</b>"}, node uses ${rss} GB, ${avail} GB RAM available`,
     digest: "Daily digest",
     valOut: (n) => `[DOWN] FLOP ${n}: validator dropped out of the active set`,
     valIn: (n) => `[OK] FLOP ${n}: validator is in the active set`,
@@ -186,6 +194,12 @@ const TEXT = {
     crashTitle: (n, k) => `[ПЕРЕЗАПУСК] FLOP ${n}: нода упала, Docker её поднял${k > 1 ? `, таких случаев: ${k}` : ""}`,
     crashLate: (n, min) => `[СБОЙ] FLOP ${n}: нода перезапустилась после падения и за ${min} мин не догнала сеть`,
     crashLine: (at, ram, seat, min) => `${at} UTC: ${ram == null ? "память перед падением неизвестна" : ram.low ? `похоже, кончилась память (оставалось ${ram.gb} ГБ)` : `свободно было ${ram.gb} ГБ, на нехватку памяти не похоже`}; ${seat == null ? "комитет неизвестен" : seat ? "<b>была в комитете</b>" : "вне комитета"}${min == null ? "" : `; догнала сеть за ${min} мин`}`,
+    statTitle: (n, from, to, k) => `[СТАТИСТИКА] FLOP ${n}, ${from}–${to} UTC: ${k ? `падений: ${k}` : "падений не было"}`,
+    statCause: (oom, n) => `Причина: ${oom === n ? "каждый раз кончалась память" : `кончилась память: ${oom}, другое или неизвестно: ${n - oom}`}`,
+    statSeat: (times, unknown) => `Во время комитета: ${times.length ? `<b>${times.length}</b> (${times.join(", ")})` : "ни разу"}${unknown ? `, неизвестно: ${unknown}` : ""}`,
+    statBack: (min) => `Docker поднимал её сам, догоняла сеть не дольше ${min} мин`,
+    statDay: (k) => `За последние 24 часа: ${k}`,
+    statNow: (ok, rss, avail) => `Сейчас: ${ok ? "в синхроне" : "<b>не в синхроне</b>"}, нода занимает ${rss} ГБ, свободно ${avail} ГБ`,
     digest: "Ежедневная сводка",
     valOut: (n) => `[СБОЙ] FLOP ${n}: валидатор выпал из активного набора`,
     valIn: (n) => `[OK] FLOP ${n}: валидатор в активном наборе`,
@@ -254,9 +268,9 @@ async function tg(method, body) {
 }
 
 // Every message carries the menu keyboard, so a section is one tap away from any alert.
-function send(text) {
+function send(text, silent = false) {
   if (!CHAT) return;
-  return tg("sendMessage", { chat_id: CHAT, text, parse_mode: "HTML", disable_web_page_preview: true, reply_markup: keyboard() })
+  return tg("sendMessage", { chat_id: CHAT, text, parse_mode: "HTML", disable_web_page_preview: true, disable_notification: silent, reply_markup: keyboard() })
     .catch((e) => console.error("send:", e.message));
 }
 
@@ -376,6 +390,10 @@ async function checkMemory() {
   if (!mem.length) return;
   memSamples.push({ rss: Math.max(...mem.map((m) => m.rss)), avail: mem[0].avail });
   if (memSamples.length > MEM_WINDOW) memSamples.shift();
+  if (CRASH_REPORT_HOURS) {
+    state.memAlert = false; // samples are still needed to tell why the node died
+    return;
+  }
   const full = memSamples.length === MEM_WINDOW;
   const floor = Math.min(...memSamples.map((m) => m.rss));
   const lowest = Math.min(...memSamples.map((m) => m.avail));
@@ -393,6 +411,22 @@ async function seatBefore(container, at) {
   const lines = await wd.logLines(container, at - 30 * 60_000, at, /not in committee for session|starting AlephBFT session/);
   const last = lines.at(-1);
   return last ? last.includes("starting AlephBFT") : null;
+}
+
+async function crashReport(node, c, hhmm) {
+  const now = Date.now(), slot = cr.slot(now, CRASH_REPORT_HOURS);
+  if (c.slot === slot) return;
+  const s = await nodeStatus(node), m = memory().find((x) => x.name === node.name);
+  const st = cr.stats(c.list.filter((x) => !x.counted), c.hist || [], now);
+  const text = [`<b>${T.statTitle(node.name, hhmm(c.sentAt || now - CRASH_REPORT_HOURS * 3600_000), hhmm(now), st.n)}</b>`];
+  if (st.n) text.push(T.statCause(st.oom, st.n), T.statSeat(st.seat.map(hhmm), st.seatUnknown));
+  if (st.slowest) text.push(T.statBack(st.slowest));
+  text.push(T.statDay(st.day), T.statNow(s.lag != null && !s.syncing && s.lag <= cr.DEFAULTS.syncLag, m?.rss ?? "?", m?.avail ?? "?"));
+  const sent = await send(text.join("\n"), cr.quiet(now));
+  if (!sent?.ok) return; // try again in a minute
+  c.slot = slot;
+  c.sentAt = now;
+  c.list = c.list.filter((x) => !x.backAt).map((x) => ({ ...x, counted: true }));
 }
 
 // A crash is followed by an automatic Docker restart within seconds, so nothing else here would notice it.
@@ -414,6 +448,7 @@ async function checkCrashes() {
         ram: low == null ? null : { gb: low, low: low <= cr.DEFAULTS.lowRamGb },
         seat: await seatBefore(node.container, now.startedAt).catch(() => null),
       });
+      c.hist = [...(c.hist || []), now.startedAt].filter((t) => Date.now() - t < 86400_000);
     }
     c.last = now;
     const open = c.list.filter((x) => !x.backAt);
@@ -422,10 +457,15 @@ async function checkCrashes() {
       if (s.lag != null && !s.syncing && s.lag <= cr.DEFAULTS.syncLag) for (const x of open) x.backAt = Date.now();
     }
     const { late, group } = cr.due(c.list, c.sentAt, Date.now());
-    const line = (x) => T.crashLine(new Date(x.at).toISOString().slice(11, 16), x.ram, x.seat, x.backAt ? Math.max(1, Math.round((x.backAt - x.at) / 60_000)) : null);
+    const hhmm = (t) => new Date(t).toISOString().slice(11, 16);
+    const line = (x) => T.crashLine(hhmm(x.at), x.ram, x.seat, x.backAt ? Math.max(1, Math.round((x.backAt - x.at) / 60_000)) : null);
     if (late.length) {
       await send(`<b>${T.crashLate(node.name, Math.round((Date.now() - late[0].at) / 60_000))}</b>\n${late.map(line).join("\n")}`);
       for (const x of late) x.late = true;
+    }
+    if (CRASH_REPORT_HOURS && node.name === VAL_NODE) {
+      await crashReport(node, c, hhmm);
+      continue;
     }
     if (group.length) {
       await send(`<b>${T.crashTitle(node.name, group.length)}</b>\n${group.map(line).join("\n")}`);

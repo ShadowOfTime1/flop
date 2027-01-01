@@ -28,3 +28,19 @@ export function due(list, lastSent, now, cfg = DEFAULTS) {
   if (!back.length || quiet(now, cfg) || now - (lastSent || 0) < cfg.gapMs) return { late: [], group: [] };
   return { late: [], group: back };
 }
+
+// Number of the current report period. Periods start at 01, 05, 09... UTC for 4 hours, which is 04, 08, 12... in Moscow.
+export const slot = (now, hours) => Math.floor((now - 3600_000) / (hours * 3600_000));
+
+// Counts for a periodic report. list: crashes since the last report; hist: start times of every crash seen in the last day.
+export function stats(list, hist, now) {
+  const back = list.filter((c) => c.backAt).map((c) => c.backAt - c.at);
+  return {
+    n: list.length,
+    oom: list.filter((c) => c.ram?.low).length,
+    seat: list.filter((c) => c.seat).map((c) => c.at),
+    seatUnknown: list.filter((c) => c.seat == null).length,
+    slowest: back.length ? Math.max(1, Math.round(Math.max(...back) / 60_000)) : null,
+    day: hist.filter((t) => now - t < 86400_000).length,
+  };
+}
